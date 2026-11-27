@@ -217,7 +217,12 @@ async def chat_voice(
     duration = None
     stage_started = time.perf_counter()
     if settings.stt_enabled:
-        stt = transcription_service.transcribe(audio_bytes, audio.filename or "audio", audio.content_type)
+        stt = await run_in_threadpool(
+            transcription_service.transcribe,
+            audio_bytes,
+            audio.filename or "audio",
+            audio.content_type,
+        )
         if not stt.ok:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

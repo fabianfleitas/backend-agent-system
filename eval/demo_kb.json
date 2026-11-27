@@ -9,7 +9,8 @@
         "La matrícula de los estudiantes ingresantes exige presentar documento de identidad, certificado de estudios o constancia de egreso y completar la ficha de inscripción en la Secretaría Académica.",
         "El periodo de matriculación se desarrolla según el calendario académico vigente. Quien no se matricula dentro del plazo pierde la regularidad y debe gestionar la reinscripción.",
         "Los estudiantes extranjeros deben presentar la documentación migratoria vigente y las convalidaciones correspondientes. La matrícula se completa con la firma de la ficha en la Secretaría.",
-        "Los estudiantes de reingreso deben regularizar su situación académica antes de matricularse. El estado de la matrícula puede consultarse en el campus virtual."
+        "Los estudiantes de reingreso deben regularizar su situación académica antes de matricularse. El estado de la matrícula puede consultarse en el campus virtual.",
+        "Los estudiantes de reingreso, una vez regularizada su situación académica, presentan documento de identidad, certificado de estudios o constancia de egreso y completan la ficha de inscripción en la Secretaría Académica."
       ]
     },
     {
@@ -48,7 +49,8 @@
         "El promedio general de la carrera se calcula ponderando las calificaciones según la carga horaria de cada asignatura.",
         "El número de oportunidades de examen por materia, el régimen de alumno libre y el recuperatorio se regulan en el reglamento académico.",
         "La inasistencia a un examen inscripto puede contar como oportunidad utilizada. La baja temporal y el cambio de carrera o de plan se tramitan según el reglamento.",
-        "La inasistencia por motivo de salud se justifica presentando el certificado médico. El reclamo de calificación se presenta por escrito dentro del plazo del reglamento."
+        "La inasistencia por motivo de salud se justifica presentando el certificado médico. El reclamo de calificación se presenta por escrito dentro del plazo del reglamento.",
+        "Para mantener la regularidad, el estudiante debe aprobar el porcentaje mínimo de materias establecido en el reglamento académico. La categoría de alumno se define según el porcentaje de materias aprobadas."
       ]
     },
     {
@@ -65,7 +67,8 @@
       "parrafos": [
         "Las fechas de inicio y fin de cada semestre figuran en el calendario académico.",
         "La inscripción a exámenes finales se realiza dentro de las fechas establecidas en el calendario académico.",
-        "El calendario de exámenes parciales y finales se publica en el campus virtual y en la Secretaría."
+        "El calendario de exámenes parciales y finales se publica en el campus virtual y en la Secretaría.",
+        "El calendario académico, con las fechas de inicio y fin de cada semestre, se publica en el campus virtual y en la Secretaría."
       ]
     },
     {
@@ -124,6 +127,15 @@
       "titulo": "Reglamento Interno",
       "parrafos": [
         "La convivencia y el uso de las instalaciones se rigen por el reglamento interno institucional."
+      ]
+    },
+    {
+      "codigo": "DEMO-015",
+      "titulo": "Derechos y Obligaciones del Estudiante",
+      "parrafos": [
+        "Son derechos del estudiante: consultar el estado de su matrícula y actualizar sus datos personales en el campus virtual, acceder al calendario académico y a los calendarios de exámenes, solicitar certificados y constancias en la Secretaría, y presentar el reclamo de calificación por escrito dentro del plazo del reglamento.",
+        "Son obligaciones del estudiante: presentar la documentación exigida para la matrícula dentro del plazo, abonar la matrícula y las cuotas según el cronograma de pagos, cumplir el porcentaje mínimo de asistencia y justificar las inasistencias por motivos de salud con certificado médico, y aprobar las asignaturas previas exigidas por el régimen de correlatividades para inscribirse en materias de un semestre superior.",
+        "Los derechos y obligaciones del estudiante se detallan en el reglamento académico; el incumplimiento de las obligaciones académicas y administrativas se rige por las disposiciones de ese reglamento."
       ]
     }
   ]

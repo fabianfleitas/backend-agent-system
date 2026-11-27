@@ -1,0 +1,16 @@
+﻿grupo,tipo_caso,casos,valores_esperados,anonimizados,fugas
+positivos,"CedulaCi (paraguaya, 6-9 digitos)",1,2,2,0
+positivos,CedulaCi (uruguaya),1,2,2,0
+positivos,CedulaCi con puntos (paraguaya),1,1,1,0
+positivos,Telefono LATAM + nombre,1,2,2,0
+positivos,cedula paraguaya con puntos,24,72,72,0
+positivos,cedula paraguaya sin separadores,24,72,72,0
+positivos,cedula uruguaya,24,72,72,0
+positivos,telefono y correo,24,72,72,0
+controles,Sin datos personales (control negativo),1,0,0,0
+controles,Control negativo sin datos personales,19,0,0,0
+tipo de PII anonimizado,PERSON (97),,97,97,0
+tipo de PII anonimizado,EMAIL_ADDRESS (97),,97,97,0
+tipo de PII anonimizado,CI (75),,75,75,0
+tipo de PII anonimizado,PHONE_NUMBER (25),,25,25,0
+tipo de PII anonimizado,ORGANIZATION (1),,1,1,0

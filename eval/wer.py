@@ -95,12 +95,16 @@ def main() -> int:
     total_edit_distance = 0
     total_reference_words = 0
     count = 0
-    for audio in sorted(AUDIOS.glob("*.wav")) + sorted(AUDIOS.glob("*.mp3")):
+    for audio in sorted(AUDIOS.glob("*.wav")) + sorted(AUDIOS.glob("*.mp3")) + sorted(AUDIOS.glob("*.m4a")):
         ref_file = audio.with_suffix(".txt")
         if not ref_file.exists():
             continue
         reference = ref_file.read_text(encoding="utf-8").strip()
-        content_type = "audio/wav" if audio.suffix == ".wav" else "audio/mpeg"
+        content_type = (
+            "audio/wav" if audio.suffix == ".wav"
+            else "audio/mp4" if audio.suffix == ".m4a"
+            else "audio/mpeg"
+        )
         hypothesis = _transcribe_file(audio, content_type)
         distance, reference_words = edit_distance(reference, hypothesis)
         value = distance / reference_words if reference_words else 0.0

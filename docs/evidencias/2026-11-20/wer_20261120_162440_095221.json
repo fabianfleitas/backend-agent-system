@@ -1,0 +1,79 @@
+{
+  "fecha": "2026-11-20T19:24:40.095423+00:00",
+  "audio_dir": "/Users/ServiciosDigitales/Documents/fabian/projects/backend-agent-system/eval/audios/human_2026-11-20",
+  "audios_evaluados": 8,
+  "audio_manifest": null,
+  "provider_gateway": "OpenRouter",
+  "stt_model": "x-ai/grok-stt-2.0",
+  "external_provider_approval": true,
+  "macro_wer": 0.0,
+  "corpus_wer": 0.0,
+  "total_edit_distance": 0,
+  "total_reference_words": 113,
+  "items": [
+    {
+      "audio": "r01_matricula_requisitos.m4a",
+      "reference_words": 9,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cuáles son los requisitos para la matrícula de ingresantes?",
+      "hypothesis": "¿Cuáles son los requisitos para la matrícula de ingresantes?"
+    },
+    {
+      "audio": "r02_fecha_inscripcion_2026.m4a",
+      "reference_words": 15,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "Necesito saber hasta qué fecha puedo inscribirme en el periodo de matrícula del semestre 2026.",
+      "hypothesis": "Necesito saber hasta qué fecha puedo inscribirme en el periodo de matrícula del semestre 2026."
+    },
+    {
+      "audio": "r03_devolucion_pago_duplicado.m4a",
+      "reference_words": 10,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cómo solicito la devolución de un pago duplicado en Tesorería?",
+      "hypothesis": "¿Cómo solicito la devolución de un pago duplicado en tesorería?"
+    },
+    {
+      "audio": "r04_tercera_oportunidad_examen.m4a",
+      "reference_words": 19,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "Perdí la materia tres veces y quiero saber qué dice el reglamento académico sobre la tercera oportunidad de examen.",
+      "hypothesis": "Perdí la materia tres veces y quiero saber qué dice el reglamento académico sobre la tercera oportunidad de examen."
+    },
+    {
+      "audio": "r05_becas_merito.m4a",
+      "reference_words": 11,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Qué becas por mérito ofrece la institución y qué promedio necesito?",
+      "hypothesis": "¿Qué becas por mérito ofrece la institución y qué promedio necesito?"
+    },
+    {
+      "audio": "r06_cuotas_marzo_abril.m4a",
+      "reference_words": 16,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "Tengo dos cuotas pendientes de marzo y abril, ¿puedo pedir un plan de pagos en Tesorería?",
+      "hypothesis": "Tengo dos cuotas pendientes de marzo y abril. ¿Puedo pedir un plan de pagos en tesorería?"
+    },
+    {
+      "audio": "r07_estado_matricula_campus.m4a",
+      "reference_words": 15,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿El estado de mi matrícula se consulta en el campus virtual o en la Secretaría?",
+      "hypothesis": "El estado de mi matrícula se consulta en el campus virtual o en la secretaría."
+    },
+    {
+      "audio": "r08_certificado_alumno_regular.m4a",
+      "reference_words": 18,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "Quiero solicitar el certificado de alumno regular para una beca, ¿en qué oficina lo tramito y cuánto tarda?",
+      "hypothesis": "Quiero solicitar el certificado de alumno regular para una beca. ¿En qué oficina lo tramito y cuánto tarda?"
+    }
+  ]
+}

@@ -23,6 +23,10 @@ AUDIOS = Path(os.environ.get("EVAL_WER_OUTPUT_DIR", str(DEFAULT_OUTPUT_DIR)))
 DATASET = ROOT / "gold_dataset.json"
 COUNT = int(os.environ.get("EVAL_WER_AUDIO_COUNT", "20"))
 MAX_COUNT = 20
+# Offset (0-based) dentro del Gold Dataset: permite generar solo un tramo
+# (p. ej. START=6 + COUNT=14 sintetiza las consultas 7..20, g07-g20) sin
+# regenerar los audios ya existentes de un run anterior.
+START = int(os.environ.get("EVAL_WER_AUDIO_START", "0"))
 
 
 def _external_provider_approved() -> bool:
@@ -57,13 +61,13 @@ def main() -> int:
     from app.services.synthesis_service import SynthesisService
 
     data = json.loads(DATASET.read_text(encoding="utf-8"))
-    items = data["items"][:COUNT]
+    items = data["items"][START:START + COUNT]
     if len(items) < COUNT:
-        print(f"Aviso: el Gold Dataset solo contiene {len(items)} consultas; se generará esa cantidad.")
+        print(f"Aviso: el Gold Dataset solo contiene {len(items)} consultas en el tramo [{START}, {START + COUNT}); se generará esa cantidad.")
     AUDIOS.mkdir(parents=True, exist_ok=True)
     synth = SynthesisService()
     created = 0
-    for idx, item in enumerate(items, start=1):
+    for idx, item in enumerate(items, start=START + 1):
         text = _speakable(item["pregunta"])
         result = synth.synthesize(text)
         if not result.ok:
@@ -76,6 +80,7 @@ def main() -> int:
         print(f"OK g{idx:02d} -> {audio.name} ({len(result.audio_bytes)} bytes)")
     manifest = {
         "fecha": datetime.now(timezone.utc).isoformat(),
+        "dataset_start_index": START,
         "audio_count_requested": COUNT,
         "audio_count_created": created,
         "source_dataset": DATASET.name,

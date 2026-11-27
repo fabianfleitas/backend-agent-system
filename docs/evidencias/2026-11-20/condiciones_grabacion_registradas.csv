@@ -1,0 +1,10 @@
+﻿variable,dato_registrado
+Locutor,Investigador; una sola persona.
+Dispositivo,Micrófono de iPhone (app Grabación de voz de iOS).
+Ambiente,"Silencioso, sin ruido de fondo relevante."
+Distancia,Aproximadamente 20–30 cm entre la boca y el micrófono.
+Formato,"M4A (AAC), 48.000 Hz, mono."
+Duración,"4,2 a 9,2 s por grabación; 53,1 s en total (ver hoja de resultados)."
+Idioma,"Español; acento del investigador (Paraguay), ritmo natural, sin lectura pausada."
+Referencia,Transcripción literal confirmada por el investigador antes del STT (r01–r08 .txt).
+Modelo STT,x-ai/grok-stt-2.0 vía OpenRouter (endpoint /audio/transcriptions).

@@ -62,7 +62,7 @@
       "id": "G008",
       "categoria": "matriculacion",
       "pregunta": "¿Dónde consulto el estado de mi matrícula?",
-      "respuesta_esperada": "El estado de la matrícula se consulta en el campus virtual o en la Secretaría Académica.",
+      "respuesta_esperada": "El estado de la matrícula se consulta en el campus virtual del estudiante.",
       "fuente_esperada": "Manual de Campus Virtual",
       "palabras_clave": ["estado", "matrícula", "campus"]
     },
@@ -118,7 +118,7 @@
       "id": "G015",
       "categoria": "aranceles",
       "pregunta": "¿Cómo solicito la devolución de un pago duplicado?",
-      "respuesta_esperada": "La devolución por pago duplicado se gestiona en la Secretaría presentando los comprobantes de ambos pagos.",
+      "respuesta_esperada": "La devolución por pago duplicado se gestiona en Tesorería presentando los comprobantes de ambos pagos y el formulario de solicitud de devolución.",
       "fuente_esperada": "Procedimiento de Tesorería",
       "palabras_clave": ["devolución", "pago duplicado", "comprobantes"]
     },

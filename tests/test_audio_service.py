@@ -104,3 +104,39 @@ def test_audio_service_get_response_audio_not_found() -> None:
 
     auth = AuthContext(external_auth_id="student-1", institucion_id=1, tipo_miembro="ESTUDIANTE", is_platform_admin=False)
     assert service.get_response_audio(999, auth) is None
+
+
+def _create_interaction(storage, repo, response_audio_bytes: bytes) -> dict:
+    service = AudioService(audio_repository=repo, storage_repository=storage, users_repository=FakeUsersRepository())
+    auth = AuthContext(external_auth_id="student-1", institucion_id=1, tipo_miembro="ESTUDIANTE", is_platform_admin=False)
+    return service.create_audio_interaction(
+        auth=auth,
+        conversation_id=1,
+        message_id=2,
+        audio_bytes=b"ORIGINAL",
+        source_filename="voice.webm",
+        source_content_type="audio/webm",
+        transcription="hola",
+        response_audio_bytes=response_audio_bytes,
+        response_content_type="audio/wav",
+    )
+
+
+def test_audio_service_skips_empty_response_upload() -> None:
+    storage = FakeStorageRepository()
+    repo = FakeAudioRepository()
+    result = _create_interaction(storage, repo, b"")
+
+    assert len(storage.uploaded) == 1
+    assert storage.uploaded[0][1] == b"ORIGINAL"
+    assert result["ruta_audio_respuesta"] is None
+
+
+def test_audio_service_uploads_response_when_available() -> None:
+    storage = FakeStorageRepository()
+    repo = FakeAudioRepository()
+    result = _create_interaction(storage, repo, b"MP3-DATA")
+
+    assert len(storage.uploaded) == 2
+    assert storage.uploaded[1][1] == b"MP3-DATA"
+    assert result["ruta_audio_respuesta"] is not None

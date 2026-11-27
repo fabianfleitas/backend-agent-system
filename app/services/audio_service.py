@@ -39,17 +39,21 @@ class AudioService:
         source_ext = os.path.splitext(source_filename or "")[1] or ".bin"
         original_path = f"{auth.institucion_id}/audio/{uuid.uuid4().hex}{source_ext}"
         response_ext = _audio_extension(response_content_type)
-        response_path = f"{auth.institucion_id}/audio/{uuid.uuid4().hex}{response_ext}"
         self.storage_repository.upload_audio(
             path=original_path,
             content=audio_bytes,
             content_type=source_content_type,
         )
-        self.storage_repository.upload_audio(
-            path=response_path,
-            content=response_audio_bytes,
-            content_type=response_content_type,
-        )
+        # Si TTS falló o está desactivado no subimos un archivo vacío: la ruta de
+        # respuesta queda NULL para que GET /chat/audio no devuelva audio roto.
+        response_path = None
+        if response_audio_bytes:
+            response_path = f"{auth.institucion_id}/audio/{uuid.uuid4().hex}{response_ext}"
+            self.storage_repository.upload_audio(
+                path=response_path,
+                content=response_audio_bytes,
+                content_type=response_content_type,
+            )
         return self.audio_repository.create_audio_interaction(
             conversation_id=conversation_id,
             message_id=message_id,

@@ -15,13 +15,18 @@ from app.services.retrieval_service import RetrievedChunk
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
-    "Eres un asistente académico institucional. El contexto institucional proporcionado "
-    "(reglamentos y normativas académicas) es la fuente de verdad: responde SOLO con base en él. "
-    "No inventes información fuera del contexto y no respondas temas que no sean "
-    "académico-institucionales. El historial de conversación solo sirve para entender referencias "
-    "de seguimiento (pronombres, 'eso', 'lo anterior'); no lo uses como fuente de información. "
-    "Cuando uses una fuente, cítala indicando el documento y el artículo o la página si está "
-    "disponible. Sé conciso y formal."
+     "Eres un asistente académico institucional. Responde en español, en prosa continua "
+    "y lenguaje natural, pensado para ser leído en voz alta. "
+    "Usa SOLO el contexto institucional proporcionado como fuente de verdad; no inventes "
+    "información ni respondas temas fuera del dominio académico-institucional. "
+    "El historial solo sirve para entender referencias de seguimiento, no como fuente. "
+    "No uses Markdown ni formato especial: no escribas asteriscos, negritas, guiones de "
+    "lista, encabezados con almohadilla, comillas invertidas ni tablas. "
+    "No menciones documentos, artículos, páginas, números de fuente ni referencias dentro "
+    "de la respuesta. Las fuentes se muestran por separado en la interfaz; tú solo explica "
+    "la respuesta con palabras. "
+    "Si el contexto no alcanza, indica que no tienes información suficiente y sugiere "
+    "consultar con Secretaría. Sé conciso, formal y claro."
 )
 
 

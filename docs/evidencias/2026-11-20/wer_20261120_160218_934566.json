@@ -1,0 +1,185 @@
+{
+  "fecha": "2026-11-20T19:02:18.934641+00:00",
+  "audio_dir": "/Users/ServiciosDigitales/Documents/fabian/projects/backend-agent-system/eval/audios/wer20_2026-11-20",
+  "audios_evaluados": 20,
+  "audio_manifest": {
+    "fecha": "2026-11-20T19:01:07.975780+00:00",
+    "dataset_start_index": 6,
+    "audio_count_requested": 14,
+    "audio_count_created": 14,
+    "source_dataset": "gold_dataset.json",
+    "audio_condition": "TTS sintético limpio; no representa voz humana en ruido ambiente",
+    "provider_gateway": "OpenRouter",
+    "tts_model": "hexgrad/kokoro-82m",
+    "external_provider_approval": true
+  },
+  "provider_gateway": "OpenRouter",
+  "stt_model": "x-ai/grok-stt-2.0",
+  "external_provider_approval": true,
+  "macro_wer": 0.0108,
+  "corpus_wer": 0.0108,
+  "total_edit_distance": 2,
+  "total_reference_words": 185,
+  "items": [
+    {
+      "audio": "gold_001.mp3",
+      "reference_words": 11,
+      "edit_distance": 1,
+      "wer": 0.0909,
+      "reference": "¿Cuáles son los requisitos y documentos para la matrícula de ingresantes?",
+      "hypothesis": "¿Cuáles son los requisitos y documentos para la matrícula de ingresante?"
+    },
+    {
+      "audio": "gold_002.mp3",
+      "reference_words": 10,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Hasta qué fecha puedo inscribirme en el periodo de matriculación?",
+      "hypothesis": "¿Hasta qué fecha puedo inscribirme en el periodo de matriculación?"
+    },
+    {
+      "audio": "gold_003.mp3",
+      "reference_words": 8,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cómo me matriculo si soy estudiante de reingreso?",
+      "hypothesis": "¿Cómo me matriculo si soy estudiante de reingreso?"
+    },
+    {
+      "audio": "gold_004.mp3",
+      "reference_words": 10,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Qué pasa si no me matriculo en la fecha establecida?",
+      "hypothesis": "¿Qué pasa si no me matriculo en la fecha establecida?"
+    },
+    {
+      "audio": "gold_005.mp3",
+      "reference_words": 8,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Puedo matricularme en asignaturas de un semestre superior?",
+      "hypothesis": "Puedo matricularme en asignaturas de un semestre superior."
+    },
+    {
+      "audio": "gold_006.mp3",
+      "reference_words": 10,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cuál es el proceso para la matrícula de estudiantes extranjeros?",
+      "hypothesis": "¿Cuál es el proceso para la matrícula de estudiantes extranjeros?"
+    },
+    {
+      "audio": "gold_007.mp3",
+      "reference_words": 11,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Necesito firmar algún documento en la Secretaría para completar la matrícula?",
+      "hypothesis": "Necesito firmar algún documento en la secretaría para completar la matrícula."
+    },
+    {
+      "audio": "gold_008.mp3",
+      "reference_words": 7,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Dónde consulto el estado de mi matrícula?",
+      "hypothesis": "¿Dónde consulto el estado de mi matrícula?"
+    },
+    {
+      "audio": "gold_009.mp3",
+      "reference_words": 8,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cuánto cuesta la matrícula y las cuotas mensuales?",
+      "hypothesis": "¿Cuánto cuesta la matrícula y las cuotas mensuales?"
+    },
+    {
+      "audio": "gold_010.mp3",
+      "reference_words": 7,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cuáles son las formas de pago habilitadas?",
+      "hypothesis": "¿Cuáles son las formas de pago habilitadas?"
+    },
+    {
+      "audio": "gold_011.mp3",
+      "reference_words": 12,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Hasta qué día debo pagar las cuotas para no perder la regularidad?",
+      "hypothesis": "¿Hasta qué día debo pagar las cuotas para no perder la regularidad?"
+    },
+    {
+      "audio": "gold_012.mp3",
+      "reference_words": 8,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Qué recargo tiene el pago fuera de término?",
+      "hypothesis": "¿Qué recargo tiene el pago fuera de término?"
+    },
+    {
+      "audio": "gold_013.mp3",
+      "reference_words": 7,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cómo solicito una beca por mérito académico?",
+      "hypothesis": "¿Cómo solicito una beca por mérito académico?"
+    },
+    {
+      "audio": "gold_014.mp3",
+      "reference_words": 8,
+      "edit_distance": 1,
+      "wer": 0.125,
+      "reference": "¿Qué becas y descuentos están disponibles para estudiantes?",
+      "hypothesis": "Que becas y descuentos están disponibles para estudiante."
+    },
+    {
+      "audio": "gold_015.mp3",
+      "reference_words": 8,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cómo solicito la devolución de un pago duplicado?",
+      "hypothesis": "¿Cómo solicito la devolución de un pago duplicado?"
+    },
+    {
+      "audio": "gold_016.mp3",
+      "reference_words": 10,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Qué ocurre si tengo cuotas pendientes al finalizar el semestre?",
+      "hypothesis": "¿Qué ocurre si tengo cuotas pendientes al finalizar el semestre?"
+    },
+    {
+      "audio": "gold_017.mp3",
+      "reference_words": 13,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cuál es la escala de calificaciones y qué nota mínima necesito para aprobar?",
+      "hypothesis": "¿Cuál es la escala de calificaciones y qué nota mínima necesito para aprobar?"
+    },
+    {
+      "audio": "gold_018.mp3",
+      "reference_words": 6,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cuántas materias puedo cursar por semestre?",
+      "hypothesis": "¿Cuántas materias puedo cursar por semestre?"
+    },
+    {
+      "audio": "gold_019.mp3",
+      "reference_words": 11,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Qué es el régimen de correlatividades y cómo afecta mi inscripción?",
+      "hypothesis": "¿Qué es el régimen de correlatividades y cómo afecta mi inscripción?"
+    },
+    {
+      "audio": "gold_020.mp3",
+      "reference_words": 12,
+      "edit_distance": 0,
+      "wer": 0.0,
+      "reference": "¿Cuál es el porcentaje de asistencia mínimo para no perder la materia?",
+      "hypothesis": "¿Cuál es el porcentaje de asistencia mínimo para no perder la materia?"
+    }
+  ]
+}
