@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from app.core.config import settings
 from app.integrations.openrouter_client import (
@@ -71,6 +71,8 @@ class GenerationResult:
     elapsed_ms: float = 0.0
     ok: bool = True
     error: Optional[str] = None
+    # True si `text` es un parcial emitido antes de un fallo mid-stream.
+    partial: bool = False
 
 
 class GenerationService:
@@ -127,6 +129,7 @@ class GenerationService:
         history: Optional[List[dict]] = None,
         max_tokens: Optional[int] = None,
         voice_mode: bool = False,
+        on_delta: Optional[Callable[[str], None]] = None,
     ) -> GenerationResult:
         """Genera una respuesta para la consulta usando chunks RAG e historial.
 
@@ -136,6 +139,8 @@ class GenerationService:
             history: turnos previos en formato chat (`role`/`content`), opcional.
             max_tokens: tope de tokens de salida; si es None usa `self.max_tokens`.
             voice_mode: si es True agrega instrucción de brevedad para TTS.
+            on_delta: callback opcional de streaming; si se entrega y el cliente
+                lo soporta, emite texto incremental por chunk.
 
         Retorna:
             `GenerationResult` con texto y métricas si tuvo éxito, o `ok=False`
@@ -169,28 +174,44 @@ class GenerationService:
                 "content": f"Contexto institucional:\n{context}\n\nPregunta: {query}",
             }
         )
-        response = self.client.chat_completion(
-            messages=messages,
-            temperature=self.temperature,
-            max_tokens=max_tokens or self.max_tokens,
-        )
+        stream_fn = getattr(self.client, "chat_completion_stream", None)
+        if on_delta is not None and callable(stream_fn):
+            response = stream_fn(
+                messages=messages,
+                temperature=self.temperature,
+                max_tokens=max_tokens or self.max_tokens,
+                on_delta=on_delta,
+            )
+        else:
+            response = self.client.chat_completion(
+                messages=messages,
+                temperature=self.temperature,
+                max_tokens=max_tokens or self.max_tokens,
+            )
+            # Fallback para clientes sin streaming: emite el texto completo una vez.
+            if on_delta is not None and response.ok and response.text:
+                on_delta(response.text)
         if not response.ok:
             # Fallo controlado: se registra y se devuelve resultado no-ok para que
-            # el pipeline aplique fallback y, si corresponde, handoff.
+            # el pipeline aplique fallback y, si corresponde, handoff. Si hubo
+            # texto parcial en streaming, se conserva (partial=True).
             logger.error(
-                "Generation failed model=%s error=%s elapsed_ms=%.1f",
+                "Generation failed model=%s error=%s elapsed_ms=%.1f partial=%s",
                 self.model,
                 response.error,
                 response.elapsed_ms,
+                response.partial,
             )
+            keep_partial = on_delta is not None and response.partial
             return GenerationResult(
-                text="",
+                text=response.text if keep_partial else "",
                 model=self.model,
-                tokens_input=0,
-                tokens_output=0,
+                tokens_input=response.prompt_tokens if keep_partial else 0,
+                tokens_output=response.completion_tokens if keep_partial else 0,
                 elapsed_ms=response.elapsed_ms,
                 ok=False,
                 error=response.error,
+                partial=bool(keep_partial),
             )
         return GenerationResult(
             text=response.text,

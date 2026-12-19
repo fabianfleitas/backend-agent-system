@@ -454,6 +454,72 @@ Respuesta: `{ "response", "sources", "audit_id", "conversation_id", "assistant_m
 - `404` si no existe la conversación o no hay turno previo (USUARIO + ASISTENTE).
 - Con `judge_enabled=true` se generan nuevos `score_*` en el `audit_log` correspondiente.
 
+## Chat de texto en streaming (SSE)
+
+```http
+POST /api/chat/query/stream
+Content-Type: application/json
+Authorization: Bearer <jwt>
+Body: { "conversation_id": 1, "message": "¿Requisitos de matrícula?" }
+```
+
+Respuesta `200` con `Content-Type: text/event-stream` (mismo auth/aislamiento/errores 403/404 que `/api/chat/query`; el preflight responde el status HTTP real antes de abrir el stream):
+
+```text
+: stream-open
+
+event: delta
+data: {"text":"Según el reglamento, "}
+
+event: done
+data: {"response":"...","sources":[...],"audit_id":"uuid","conversation_id":1,"user_message":{...},"assistant_message":{...}}
+
+event: error
+data: {"detail":"...","status":500}
+```
+
+- `delta`: texto incremental (ya desanonimizado si PII está activo); la concatenación de todos los `delta` coincide con `done.response`. Si el pipeline no usa LLM (guard/mock/PII fail-closed), se emite `done.response` como un único `delta`.
+- `warning` (opcional): `{"code":"LLM_FAILED_PARTIAL","detail":"..."}` cuando el LLM se cortó tras emitir texto; el `done` conserva el parcial.
+- `done`: mismo payload que `POST /api/chat/query`; la persistencia (RPC `create_assistant_turn`, auditoría, fuentes, handoff) es equivalente al flujo no-stream.
+- Fallo mid-stream del LLM: se conserva el parcial emitido (`LLM_FAILED_PARTIAL` en observaciones) y se emite `error`/`done` con lo persistido.
+- El frontend usa este endpoint automáticamente para consultas de texto, muestra la respuesta mientras llega y cae a `/api/chat/query` si el backend no soporta streaming (404/405/501) antes del primer delta. El endpoint JSON clásico sigue disponible sin cambios; voz/audio no usan streaming.
+
+## Chat por voz en streaming (SSE)
+
+```http
+POST /api/chat/voice/stream?conversation_id=1
+Content-Type: multipart/form-data
+
+audio: File
+consent_external_processing: true
+```
+
+Mismo consentimiento fail-closed (`400` sin consentimiento, `503` si no se puede auditar `VOICE_EXTERNAL_PROCESSING_CONSENT` antes de STT/TTS) y preflight `403/404` antes de abrir el stream. Eventos:
+
+```text
+: stream-open
+
+event: stt
+data: {"transcription":"...","transcription_model":"...","duration":3.9}
+
+event: delta
+data: {"text":"Según el reglamento, "}
+
+event: warning
+data: {"code":"LLM_FAILED_PARTIAL","detail":"..."}   (solo si el LLM se cortó con parcial)
+
+event: done
+data: {"response":"...","transcription":"...","sources":[...],"audio_base64":"...","audio_content_type":"audio/mpeg","audio_interaction":null,"audit_id":"...","conversation_id":1,"user_message":{...},"assistant_message":{...}}
+
+event: error
+data: {"detail":"...","status":503}
+```
+
+- `stt` llega al terminar la transcripción; `delta` mientras el LLM responde (texto ya restaurado de PII); `done` tras sintetizar TTS (una sola llamada, sin partir frases) y programar la persistencia de audio en background.
+- Si TTS falla: `done` sin `audio_base64` y `TTS_FAILED` en `observaciones` (degradación graceful).
+- Si STT falla: `error` con `status=503` (HTTP ya es 200 por el stream), sin llamar al chat.
+- El frontend muestra la transcripción y la respuesta incremental, y cae a `/api/chat/voice` si el endpoint no existe (404/405/501) antes del primer delta. El endpoint JSON clásico sigue disponible.
+
 ## Chat por voz
 
 ```http

@@ -113,6 +113,44 @@ def _touch_conversation_bg(
 
 # Respuesta fija cuando el retrieval RAG no recupera ningun chunk: la consulta se
 # considera fuera de dominio institucional (guard) y no se llama al LLM.
+class _StreamingPiiRestorer:
+    """Restaura tokens PII en streaming sin emitir tokens incompletos.
+
+    Si un chunk termina en un `[` sin `]` posterior, se retiene desde ese `[`
+    hasta que cierre el token (o termine el stream). El texto restaurado emitido
+    equivale exactamente a `PiiService.restore(texto_completo, mappings)`.
+    """
+
+    def __init__(self, mappings: List[dict]) -> None:
+        self._mappings = mappings
+        self._buffer = ""
+
+    def _restore(self, text: str) -> str:
+        if not text:
+            return ""
+        return PiiService.restore(text, self._mappings)
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buffer += chunk
+        last_open = self._buffer.rfind("[")
+        if last_open != -1 and "]" not in self._buffer[last_open:]:
+            safe = self._buffer[:last_open]
+            self._buffer = self._buffer[last_open:]
+        else:
+            safe = self._buffer
+            self._buffer = ""
+        return self._restore(safe)
+
+    def flush(self) -> str:
+        if not self._buffer:
+            return ""
+        tail = self._buffer
+        self._buffer = ""
+        return self._restore(tail)
+
+
 def _create_handoff_bg(
     handoff_service: HandoffService,
     audit_repository: AuditRepository,
@@ -254,15 +292,26 @@ class ChatService:
         conversation_id: int,
         message: str,
         background_tasks: Optional[Any] = None,
+        on_delta: Optional[Any] = None,
+        prepared_conversation: Optional[dict] = None,
     ) -> Optional[ChatResult]:
         """Procesa una consulta de chat de texto por el pipeline RAG+LLM completo.
 
         Retorna None si la conversacion no existe o no pertenece al usuario.
         `background_tasks` (FastAPI BackgroundTasks) difiere escrituras no
-        críticas (`message_documents`, `touch_conversation`) tras la respuesta.
+        críticas (`message_documents`, `touch_conversation`, `handoff`) tras la
+        respuesta. `on_delta(texto)` habilita streaming del LLM (texto ya
+        restaurado de PII). `prepared_conversation` evita repetir la lectura de
+        la conversación cuando la ruta ya la validó (endpoint streaming).
         """
         return self._answer_query(
-            auth, conversation_id, message, origin="text", background_tasks=background_tasks
+            auth,
+            conversation_id,
+            message,
+            origin="text",
+            background_tasks=background_tasks,
+            on_delta=on_delta,
+            prepared_conversation=prepared_conversation,
         )
 
     def answer_voice_query(
@@ -271,12 +320,15 @@ class ChatService:
         conversation_id: int,
         transcription: str,
         background_tasks: Optional[Any] = None,
+        on_delta: Optional[Any] = None,
+        prepared_conversation: Optional[dict] = None,
     ) -> Optional[ChatResult]:
         """Procesa una consulta de voz con la transcripcion ya obtenida por STT.
 
         Con `stt_enabled=False` usa el camino mock historico (`_answer_voice_mock`);
         con STT real habilitado reutiliza el mismo pipeline que el texto,
-        marcando `origin="voice"` en las notas de auditoria.
+        marcando `origin="voice"` en las notas de auditoria. `on_delta` habilita
+        streaming del texto del LLM (restaurado de PII) antes del TTS final.
         """
         if not settings.stt_enabled:
             return self._answer_voice_mock(auth, conversation_id, transcription)
@@ -286,6 +338,8 @@ class ChatService:
             transcription,
             origin="voice",
             background_tasks=background_tasks,
+            on_delta=on_delta,
+            prepared_conversation=prepared_conversation,
         )
 
     def _answer_query(
@@ -295,6 +349,8 @@ class ChatService:
         message: str,
         origin: str,
         background_tasks: Optional[Any] = None,
+        on_delta: Optional[Any] = None,
+        prepared_conversation: Optional[dict] = None,
     ) -> Optional[ChatResult]:
         """Pipeline completo de respuesta para una consulta (texto o voz real).
 
@@ -325,8 +381,17 @@ class ChatService:
         # Se exige institucion activa; solo platform admin puede operar sin ella.
         if auth.institucion_id is None and not auth.is_platform_admin:
             raise HTTPException(status_code=403, detail="Institution membership required")
-        conversation = self.get_owned_conversation(conversation_id, auth.external_auth_id, auth.institucion_id)
-        if not conversation:
+        conversation = prepared_conversation or self.get_owned_conversation(
+            conversation_id, auth.external_auth_id, auth.institucion_id
+        )
+        if (
+            not conversation
+            or conversation.get("external_auth_id") != auth.external_auth_id
+            or (
+                auth.institucion_id is not None
+                and conversation.get("institucion_id") not in (None, auth.institucion_id)
+            )
+        ):
             return None
 
         phase_started = time.perf_counter()
@@ -373,6 +438,31 @@ class ChatService:
         # La carga del detector PII ocurre en startup (PII_WARMUP_ON_STARTUP);
         # se conserva la clave en 0.0 por compatibilidad de logs/diagnóstico.
         timings_ms["pii_engine_load_once"] = 0.0
+
+        # Streaming de texto: restaura tokens PII antes de emitir (reteniendo
+        # un posible token partido entre chunks).
+        stream_restorer: Optional[_StreamingPiiRestorer] = (
+            _StreamingPiiRestorer(pending_mappings)
+            if on_delta is not None and pending_mappings
+            else None
+        )
+
+        def _emit_delta(chunk: str) -> None:
+            if on_delta is None or not chunk:
+                return
+            if stream_restorer is not None:
+                safe = stream_restorer.feed(chunk)
+                if safe:
+                    on_delta(safe)
+            else:
+                on_delta(chunk)
+
+        def _flush_stream_restorer() -> None:
+            if stream_restorer is None or on_delta is None:
+                return
+            tail = stream_restorer.flush()
+            if tail:
+                on_delta(tail)
 
         phase_started = time.perf_counter()
         # El mensaje USER se persiste siempre con el texto original; el anonimizado
@@ -503,20 +593,26 @@ class ChatService:
                 )
                 if llm_enabled:
                     # Historial ya prefetcheado en paralelo con el retrieval.
+                    generation_kwargs: dict[str, Any] = {}
+                    if origin == "voice":
+                        generation_kwargs.update(
+                            {
+                                "max_tokens": settings.llm_voice_max_tokens,
+                                "voice_mode": True,
+                            }
+                        )
+                    if on_delta is not None:
+                        generation_kwargs["on_delta"] = _emit_delta
                     generation_started = time.perf_counter()
                     generation = generation_service.generate(
                         query_text,
                         retrieved.chunks,
                         history=history,
-                        **(
-                            {
-                                "max_tokens": settings.llm_voice_max_tokens,
-                                "voice_mode": True,
-                            }
-                            if origin == "voice"
-                            else {}
-                        ),
+                        **generation_kwargs,
                     )
+                    # Emite el remanente retenido por el restaurador PII (token
+                    # partido al final) antes de continuar con la persistencia.
+                    _flush_stream_restorer()
                     timings_ms["generation"] = (time.perf_counter() - generation_started) * 1000.0
                     generation_model = generation.model
                     generation_elapsed_ms = float(getattr(generation, "elapsed_ms", 0.0) or 0.0)
@@ -562,24 +658,56 @@ class ChatService:
                             # Juez activo pero la consulta no cayo en la muestra configurable.
                             observaciones = f"{observaciones} | JUDGE:skipped_sample"
                     else:
-                        # Fallback controlado si el LLM falla: mensaje generico,
-                        # nota LLM_FAILED y potencial handoff por fallo de modelo.
-                        logger.error(
-                            "LLM generation failed conversation_id=%s model=%s error=%s",
-                            conversation_id,
-                            generation.model,
-                            generation.error,
+                        partial_text = (
+                            generation.text
+                            if on_delta is not None
+                            and getattr(generation, "partial", False)
+                            and generation.text
+                            else ""
                         )
-                        answer = LLM_UNAVAILABLE_MESSAGE
-                        modelo_ia = generation.model
-                        observaciones = f"LLM_FAILED: {generation.error} [{origin}]"
-                        handoff_motivo = self.handoff_service.should_escalate(
-                            message,
-                            institucion_id=auth.institucion_id,
-                            llm_failed=True,
-                        )
-                        if handoff_motivo:
-                            handoff_resumen = f"Fallo del modelo: {generation.error}"
+                        if partial_text:
+                            # Fallo mid-stream con texto ya emitido: se conserva
+                            # el parcial (el cliente ya lo recibió) en lugar de
+                            # reemplazarlo por el mensaje genérico.
+                            logger.error(
+                                "LLM stream partial failure conversation_id=%s model=%s error=%s",
+                                conversation_id,
+                                generation.model,
+                                generation.error,
+                            )
+                            answer = partial_text
+                            modelo_ia = generation.model
+                            tokens_input = generation.tokens_input
+                            tokens_output = generation.tokens_output
+                            observaciones = (
+                                f"LLM_FAILED_PARTIAL: {generation.error} [{origin}]"
+                            )
+                            handoff_motivo = self.handoff_service.should_escalate(
+                                message,
+                                institucion_id=auth.institucion_id,
+                                llm_failed=True,
+                            )
+                            if handoff_motivo:
+                                handoff_resumen = f"Fallo del modelo: {generation.error}"
+                        else:
+                            # Fallback controlado si el LLM falla: mensaje generico,
+                            # nota LLM_FAILED y potencial handoff por fallo de modelo.
+                            logger.error(
+                                "LLM generation failed conversation_id=%s model=%s error=%s",
+                                conversation_id,
+                                generation.model,
+                                generation.error,
+                            )
+                            answer = LLM_UNAVAILABLE_MESSAGE
+                            modelo_ia = generation.model
+                            observaciones = f"LLM_FAILED: {generation.error} [{origin}]"
+                            handoff_motivo = self.handoff_service.should_escalate(
+                                message,
+                                institucion_id=auth.institucion_id,
+                                llm_failed=True,
+                            )
+                            if handoff_motivo:
+                                handoff_resumen = f"Fallo del modelo: {generation.error}"
                 else:
                     # LLM deshabilitado: respuesta mock que muestra conteo y preview
                     # del primer fragmento recuperado (utilidad de desarrollo).
