@@ -103,6 +103,115 @@ def test_honeypot_responde_como_exito(monkeypatch):
     assert res.json()["id"] == 0
 
 
+def test_captcha_invalido_no_persiste(monkeypatch):
+    monkeypatch.setattr(settings, "captcha_enabled", True)
+    monkeypatch.setattr(settings, "captcha_secret_key", "secreto")
+    monkeypatch.setattr(
+        "app.api.public.routes.CaptchaService.verify",
+        lambda self, token, remote_ip=None: False,
+    )
+    fake = FakeService()
+
+    res = _client(monkeypatch, fake).post("/api/public/solicitudes-acceso", json=VALIDO)
+
+    assert res.status_code == 400
+    assert fake.creadas == []
+
+
+def test_captcha_valido_crea_solicitud(monkeypatch):
+    monkeypatch.setattr(settings, "captcha_enabled", True)
+    monkeypatch.setattr(settings, "captcha_secret_key", "secreto")
+    monkeypatch.setattr(
+        "app.api.public.routes.CaptchaService.verify",
+        lambda self, token, remote_ip=None: True,
+    )
+    fake = FakeService()
+
+    res = _client(monkeypatch, fake).post(
+        "/api/public/solicitudes-acceso", json={**VALIDO, "captcha_token": "tok_123"}
+    )
+
+    assert res.status_code == 201
+    assert len(fake.creadas) == 1
+
+
+def test_captcha_deshabilitado_crea_solicitud(monkeypatch):
+    monkeypatch.setattr(settings, "captcha_enabled", False)
+    fake = FakeService()
+
+    res = _client(monkeypatch, fake).post("/api/public/solicitudes-acceso", json=VALIDO)
+
+    assert res.status_code == 201
+    assert len(fake.creadas) == 1
+
+
+def test_captcha_habilitado_sin_secret_devuelve_503(monkeypatch):
+    monkeypatch.setattr(settings, "captcha_enabled", True)
+    monkeypatch.setattr(settings, "captcha_secret_key", "")
+    fake = FakeService()
+
+    res = _client(monkeypatch, fake).post(
+        "/api/public/solicitudes-acceso", json={**VALIDO, "captcha_token": "tok_123"}
+    )
+
+    assert res.status_code == 503
+    assert fake.creadas == []
+
+
+class FakeCaptchaResponse:
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self) -> bytes:
+        return self.body
+
+
+def test_captcha_service_valida_token():
+    from app.services.captcha_service import CaptchaService
+
+    svc = CaptchaService(
+        enabled=True,
+        secret_key="secreto",
+        opener=lambda request, timeout: FakeCaptchaResponse(b'{"success": true}'),
+    )
+
+    assert svc.verify("tok_123") is True
+
+
+def test_captcha_service_rechaza_token():
+    from app.services.captcha_service import CaptchaService
+
+    svc = CaptchaService(
+        enabled=True,
+        secret_key="secreto",
+        opener=lambda request, timeout: FakeCaptchaResponse(
+            b'{"success": false, "error-codes": ["invalid-input-response"]}'
+        ),
+    )
+
+    assert svc.verify("token-invalido") is False
+
+
+def test_captcha_service_deshabilitado_no_llama_al_proveedor():
+    from app.services.captcha_service import CaptchaService
+
+    svc = CaptchaService(
+        enabled=False,
+        secret_key=None,
+        opener=lambda request, timeout: (_ for _ in ()).throw(
+            AssertionError("no debe llamar al proveedor")
+        ),
+    )
+
+    assert svc.verify(None) is True
+
+
 class FakeRepo:
     def __init__(self) -> None:
         self.payloads: list = []

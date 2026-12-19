@@ -1,3 +1,21 @@
+"""Servicio de generación de respuestas con LLM vía OpenRouter.
+
+Responsabilidades:
+- Construir el prompt (system prompt institucional + historial opcional +
+  contexto RAG + pregunta) y llamar al cliente LLM compatible OpenAI.
+- Devolver `GenerationResult` con texto, modelo, tokens de entrada/salida,
+  latencia y estado `ok`/`error`.
+
+Invariantes:
+- La fuente de verdad es el contexto RAG (`chunks`); el historial solo ayuda a
+  entender referencias de seguimiento. Sin chunks no se llama al LLM: se
+  devuelve `ok=False`, `error='no context provided'`.
+- Los fallos del cliente LLM no lanzan excepción: se devuelven como
+  `GenerationResult` con `ok=False` y `text=""` para que el pipeline de chat
+  aplique el fallback controlado (`LLM_FAILED`) y opcionalmente derive a humano.
+- El system prompt prohibe Markdown y referencias a fuentes en el texto (se
+  muestran aparte en la UI) para que la respuesta sea apta para TTS.
+"""
 from __future__ import annotations
 
 import logging
@@ -14,6 +32,8 @@ from app.services.retrieval_service import RetrievedChunk
 
 logger = logging.getLogger(__name__)
 
+# Prompt de sistema fijo: define dominio académico institucional, español en
+# prosa continua apta para lectura en voz alta y restricción a la evidencia RAG.
 SYSTEM_PROMPT = (
      "Eres un asistente académico institucional. Responde en español, en prosa continua "
     "y lenguaje natural, pensado para ser leído en voz alta. "
@@ -30,8 +50,20 @@ SYSTEM_PROMPT = (
 )
 
 
+# Instrucción adicional cuando la respuesta se leerá por voz: acota extensión
+# para reducir latencia de TTS y mejorar la escucha. El máximo de palabras se
+# configura con LLM_VOICE_MAX_WORDS (default 40).
+def voice_brevity_instruction(max_words: int) -> str:
+    return (
+        f" Responde de forma muy breve para ser leída en voz alta: como máximo "
+        f"{max_words} palabras y dos o tres frases completas. Empieza con una "
+        f"oración corta y directa."
+    )
+
+
 @dataclass
 class GenerationResult:
+    """Resultado de una generación LLM (éxito o fallo controlado)."""
     text: str
     model: str
     tokens_input: int
@@ -42,6 +74,8 @@ class GenerationResult:
 
 
 class GenerationService:
+    """Ejecuta la generación de respuestas sobre el contexto recuperado."""
+
     def __init__(
         self,
         client: Optional[LLMClient] = None,
@@ -52,7 +86,10 @@ class GenerationService:
         provider: Optional[dict] = None,
         reasoning_effort: Optional[str] = None,
     ) -> None:
+        # Resolución de parámetros: overrides explícitos > settings (.env).
+        # El modelo suele venir resuelto por institución desde el pipeline de chat.
         resolved_model = model or settings.llm_model
+        # Preferencias de proveedor/fallback de OpenRouter (orden y allow_fallbacks).
         resolved_provider = (
             provider
             if provider is not None
@@ -61,6 +98,7 @@ class GenerationService:
                 settings.llm_provider_allow_fallbacks,
             )
         )
+        # None desactiva el esfuerzo de razonamiento; el string se pasa tal cual.
         resolved_reasoning = (
             reasoning_effort
             if reasoning_effort is not None
@@ -87,8 +125,27 @@ class GenerationService:
         query: str,
         chunks: List[RetrievedChunk],
         history: Optional[List[dict]] = None,
+        max_tokens: Optional[int] = None,
+        voice_mode: bool = False,
     ) -> GenerationResult:
+        """Genera una respuesta para la consulta usando chunks RAG e historial.
+
+        Parámetros:
+            query: pregunta del usuario (ya anonimizada si la política PII está ON).
+            chunks: fragmentos recuperados que conforman la única fuente de verdad.
+            history: turnos previos en formato chat (`role`/`content`), opcional.
+            max_tokens: tope de tokens de salida; si es None usa `self.max_tokens`.
+            voice_mode: si es True agrega instrucción de brevedad para TTS.
+
+        Retorna:
+            `GenerationResult` con texto y métricas si tuvo éxito, o `ok=False`
+            con `error` si no hay contexto o falla el proveedor. No lanza
+            excepciones del cliente.
+
+        Efecto secundario: llamada externa a OpenRouter (LLM).
+        """
         if not chunks:
+            # Sin evidencia recuperada no se invoca al LLM (evita alucinaciones).
             return GenerationResult(
                 text="",
                 model=self.model,
@@ -98,7 +155,12 @@ class GenerationService:
                 error="no context provided",
             )
         context = self._build_context(chunks)
-        messages: List[dict] = [{"role": "system", "content": self.system_prompt}]
+        system_prompt = self.system_prompt
+        if voice_mode:
+            max_words = max(10, int(getattr(settings, "llm_voice_max_words", 40) or 40))
+            system_prompt = f"{system_prompt}{voice_brevity_instruction(max_words)}"
+        # Orden del prompt: system → historial previo → contexto RAG + pregunta actual.
+        messages: List[dict] = [{"role": "system", "content": system_prompt}]
         if history:
             messages.extend(history)
         messages.append(
@@ -110,9 +172,11 @@ class GenerationService:
         response = self.client.chat_completion(
             messages=messages,
             temperature=self.temperature,
-            max_tokens=self.max_tokens,
+            max_tokens=max_tokens or self.max_tokens,
         )
         if not response.ok:
+            # Fallo controlado: se registra y se devuelve resultado no-ok para que
+            # el pipeline aplique fallback y, si corresponde, handoff.
             logger.error(
                 "Generation failed model=%s error=%s elapsed_ms=%.1f",
                 self.model,
@@ -138,6 +202,12 @@ class GenerationService:
         )
 
     def _build_context(self, chunks: List[RetrievedChunk]) -> str:
+        """Formatea los chunks como bloques numerados con título y página.
+
+        El etiquetado `[Fuente N: ...]` permite al modelo citar evidencia durante
+        el razonamiento; el system prompt le indica no exponer estas etiquetas en
+        la respuesta final.
+        """
         blocks = [
             f"[Fuente {i + 1}: {chunk.document_title} | página {chunk.page_number}]\n{chunk.chunk_text}"
             for i, chunk in enumerate(chunks)

@@ -1,3 +1,10 @@
+"""Schemas de entrada/salida para la administración institucional y de plataforma.
+
+Cubren los endpoints de `/api/admin/*` (usuarios, documentos, categorías, configuración,
+plantillas de correo, SMTP, notificaciones, feedback, escalamientos, suscripciones y
+billing/Stripe) y el CRUD global de `/api/platform/*` (instituciones, miembros, usuarios,
+admins de plataforma, planes, suscripciones, pagos y comprobantes).
+"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -9,23 +16,36 @@ from app.schemas.common import DocumentOut, DocumentVersionOut
 
 
 class MemberIn(BaseModel):
+    """Alta de miembro institucional (`POST /api/platform/institutions/{id}/members`)."""
+
     external_auth_id: str
+    # Tipo de miembro dentro de la institución: ADMIN, SECRETARIA o ESTUDIANTE.
     tipo_miembro: str = "ESTUDIANTE"
 
 
 class UserCreateIn(BaseModel):
+    """Creación de usuario desde plataforma (`POST /api/platform/users`).
+
+    Permite incluir opcionalmente la membresía institucional en el mismo request.
+    """
+
     external_auth_id: str
     email: str
     full_name: Optional[str] = None
+    # Membresía opcional: si se indican, se crea la membresía junto con el usuario.
     institucion_id: Optional[int] = None
     tipo_miembro: str = "ESTUDIANTE"
 
 
 class PlatformAdminIn(BaseModel):
+    """Concesión de rol de administrador global (`POST /api/platform/admins`)."""
+
     external_auth_id: str
 
 
 class PlatformAdminOut(BaseModel):
+    """Representación de un administrador de plataforma en `GET /api/platform/admins`."""
+
     external_auth_id: str
     email: Optional[str] = None
     full_name: Optional[str] = None
@@ -33,6 +53,8 @@ class PlatformAdminOut(BaseModel):
     created_at: Optional[str] = None
 
 class InstitutionIn(BaseModel):
+    """Payload de creación/actualización de institución (`POST/PUT /api/platform/institutions`)."""
+
     codigo: Optional[str] = None
     nombre: str
     nombre_comercial: Optional[str] = None
@@ -43,6 +65,8 @@ class InstitutionIn(BaseModel):
     telefono_contacto: Optional[str] = None
 
 class MemberOut(BaseModel):
+    """Miembro de una institución devuelto por los endpoints de membresías de plataforma."""
+
     id: int
     external_auth_id: str
     tipo_miembro: str
@@ -52,6 +76,8 @@ class MemberOut(BaseModel):
     full_name: Optional[str] = None
 
 class InstitutionOut(BaseModel):
+    """Institución tal como la exponen los endpoints de plataforma y `/api/admin/*`."""
+
     id: int
     codigo: Optional[str] = None
     nombre: str
@@ -67,6 +93,8 @@ class InstitutionOut(BaseModel):
     updated_at: Optional[str] = None
 
 class PlanOut(BaseModel):
+    """Plan comercial de suscripción (`GET /api/admin/plans`, `GET /api/platform/plans`)."""
+
     id: int
     codigo: Optional[str] = None
     nombre: str
@@ -77,6 +105,7 @@ class PlanOut(BaseModel):
     max_documentos: Optional[int] = None
     max_usuarios: Optional[int] = None
     max_estudiantes: Optional[int] = None
+    # Límites/características adicionales en formato libre.
     features: Optional[dict] = None
     activo: bool = True
     stripe_product_id: Optional[str] = None
@@ -86,6 +115,8 @@ class PlanOut(BaseModel):
 
 
 class PlanIn(BaseModel):
+    """Payload de creación/actualización de plan (`POST/PUT /api/platform/plans`)."""
+
     codigo: Optional[str] = None
     nombre: str
     descripcion: Optional[str] = None
@@ -99,10 +130,14 @@ class PlanIn(BaseModel):
 
 
 class StripePlanSyncIn(BaseModel):
+    """Solicitud de sincronización de un plan local con Stripe (`POST /api/admin/stripe/sync-plan`)."""
+
     plan_id: int
 
 
 class StripePlanSyncOut(BaseModel):
+    """Resultado de la sincronización del plan con Stripe."""
+
     plan_id: int
     stripe_product_id: Optional[str] = None
     stripe_price_id: Optional[str] = None
@@ -111,10 +146,14 @@ class StripePlanSyncOut(BaseModel):
 
 
 class SubscriptionCreateIn(BaseModel):
+    """Solicitud de creación de suscripción en Stripe (`POST /api/admin/stripe/create-subscription`)."""
+
     plan_id: int
 
 
 class SubscriptionCreateOut(BaseModel):
+    """Datos de la suscripción recién creada en Stripe."""
+
     subscription_id: str
     customer_id: str
     status: Optional[str] = None
@@ -123,10 +162,15 @@ class SubscriptionCreateOut(BaseModel):
 
 
 class SubscriptionCancelIn(BaseModel):
+    """Solicitud de cancelación de suscripción (`POST /api/admin/stripe/cancel-subscription`)."""
+
+    # Por defecto la cancelación se programa al final del período vigente.
     cancel_at_period_end: bool = True
 
 
 class SubscriptionActionOut(BaseModel):
+    """Estado de la suscripción tras una acción (cancelar, reactivar, cambiar plan)."""
+
     subscription_id: str
     customer_id: Optional[str] = None
     status: Optional[str] = None
@@ -135,15 +179,21 @@ class SubscriptionActionOut(BaseModel):
 
 
 class CheckoutSessionIn(BaseModel):
+    """Solicitud de sesión de checkout hospedado por Stripe (`POST /api/admin/stripe/checkout`)."""
+
     plan_id: int
     success_url: str = "https://example.com/success"
     cancel_url: str = "https://example.com/cancel"
 
 class CheckoutSessionOut(BaseModel):
+    """URL e identificador de la sesión de checkout de Stripe."""
+
     url: Optional[str] = None
     session_id: Optional[str] = None
 
 class StripeSubscriptionOut(BaseModel):
+    """Estado de la suscripción sincronizada desde Stripe (`GET /api/admin/stripe/subscription`)."""
+
     subscription_id: str
     customer_id: Optional[str] = None
     status: Optional[str] = None
@@ -155,20 +205,28 @@ class StripeSubscriptionOut(BaseModel):
 
 
 class StripePortalSessionIn(BaseModel):
+    """Solicitud de sesión del portal de cliente de Stripe (`POST /api/admin/stripe/portal-session`)."""
+
     return_url: str
 
 
 class StripePortalSessionOut(BaseModel):
+    """URL e identificadores de la sesión del portal de Stripe."""
+
     url: str
     id: Optional[str] = None
     customer_id: Optional[str] = None
 
 
 class SubscriptionChangePlanIn(BaseModel):
+    """Solicitud de cambio de plan de la suscripción (`POST /api/admin/stripe/change-plan`)."""
+
     plan_id: int
 
 
 class SubscriptionChangePlanOut(BaseModel):
+    """Resultado del cambio de plan en Stripe."""
+
     subscription_id: str
     customer_id: Optional[str] = None
     status: Optional[str] = None
@@ -176,6 +234,8 @@ class SubscriptionChangePlanOut(BaseModel):
     client_secret: Optional[str] = None
 
 class SubscriptionOut(BaseModel):
+    """Suscripción institucional persistida en Supabase (`GET /api/admin/subscription`)."""
+
     id: int
     institucion_id: Optional[int] = None
     plan_id: int
@@ -194,6 +254,8 @@ class SubscriptionOut(BaseModel):
     updated_at: Optional[str] = None
 
 class PagoOut(BaseModel):
+    """Pago registrado para una institución (`GET /api/admin/pagos`, `/api/platform/pagos`)."""
+
     id: int
     institucion_id: Optional[int] = None
     suscripcion_id: Optional[int] = None
@@ -206,6 +268,8 @@ class PagoOut(BaseModel):
     created_at: Optional[str] = None
 
 class SubscriptionHistoryOut(BaseModel):
+    """Evento del historial de una suscripción (`GET /api/admin/subscription/history`)."""
+
     id: int
     suscripcion_id: int
     tipo_evento: Optional[str] = None
@@ -218,6 +282,8 @@ class SubscriptionHistoryOut(BaseModel):
     created_at: Optional[str] = None
 
 class ComprobanteOut(BaseModel):
+    """Comprobante de pago (`GET /api/admin/comprobantes`, `/api/platform/comprobantes`)."""
+
     id: int
     institucion_id: Optional[int] = None
     pago_id: Optional[int] = None
@@ -233,13 +299,21 @@ class ComprobanteOut(BaseModel):
     created_at: Optional[str] = None
 
 class ConfigParamIn(BaseModel):
+    """Parámetro de configuración a crear/actualizar (`PUT /api/admin/config/{clave}`).
+
+    En la ruta la `clave` viene del path; el body aporta valor, tipo y descripción.
+    """
+
     clave: str
     valor: str
+    # Tipo del valor (p. ej. string, int, bool, float) para parseo en configuración.
     tipo: str = "string"
     descripcion: Optional[str] = None
 
 
 class EmailTemplateOut(BaseModel):
+    """Plantilla de correo institucional o global (`GET /api/admin/email-templates`)."""
+
     id: int
     institucion_id: Optional[int] = None
     codigo: str
@@ -253,6 +327,8 @@ class EmailTemplateOut(BaseModel):
 
 
 class EmailTemplateIn(BaseModel):
+    """Payload de creación/actualización de plantilla de correo."""
+
     codigo: str
     nombre: str
     asunto: str
@@ -262,6 +338,11 @@ class EmailTemplateIn(BaseModel):
 
 
 class SmtpConfigOut(BaseModel):
+    """Configuración SMTP institucional expuesta al admin.
+
+    No incluye la contraseña por seguridad.
+    """
+
     institucion_id: Optional[int] = None
     servidor: str
     puerto: int = 587
@@ -274,10 +355,13 @@ class SmtpConfigOut(BaseModel):
 
 
 class SmtpConfigIn(BaseModel):
+    """Payload de guardado de configuración SMTP (`PUT /api/admin/smtp`)."""
+
     servidor: str
     puerto: int = 587
     cifrado: str = "STARTTLS"
     usuario: Optional[str] = None
+    # La contraseña solo se recibe en escritura; nunca se devuelve en SmtpConfigOut.
     password: Optional[str] = None
     correo_remitente: str
     nombre_remitente: Optional[str] = None
@@ -286,6 +370,11 @@ class SmtpConfigIn(BaseModel):
 
 
 class NotificationOut(BaseModel):
+    """Notificación del sistema (`GET /api/admin/notifications`).
+
+    También se reutiliza como contenedor de escalamientos a operador humano.
+    """
+
     id: int
     institucion_id: Optional[int] = None
     tipo: str = "SYSTEM"
@@ -301,12 +390,16 @@ class NotificationOut(BaseModel):
 
 
 class SendTestIn(BaseModel):
+    """Payload de envío de correo de prueba (`POST /api/admin/notifications/send-test`)."""
+
     email: str
     asunto: Optional[str] = None
     mensaje: Optional[str] = None
 
 
 class AdminFeedbackOut(BaseModel):
+    """Feedback de usuario visto por el administrador (`GET /api/admin/feedback`)."""
+
     id: int
     message_id: int
     conversacion_id: Optional[int] = None
@@ -318,28 +411,40 @@ class AdminFeedbackOut(BaseModel):
     created_at: Optional[str] = None
 
 class ConfigParamOut(BaseModel):
+    """Parámetro de configuración operativa (`GET /api/admin/config`).
+
+    Los campos aparecen sin valor por defecto (siempre presentes en la respuesta).
+    """
+
     id: int
     institucion_id: Optional[int]
     clave: str
     valor: str
     tipo: str
     descripcion: Optional[str]
+    # Indica si el admin institucional puede modificar el parámetro desde el dashboard.
     editable_desde_dashboard: bool
     activo: bool
     created_at: Optional[str]
     updated_at: Optional[str]
 
 class AdminUploadDocumentOut(BaseModel):
+    """Respuesta de carga de documento (`POST /api/admin/documents`)."""
+
     document: DocumentOut
     version: DocumentVersionOut
 
 
 class AdminUploadVersionOut(BaseModel):
+    """Respuesta de carga de nueva versión (`POST /api/admin/documents/{id}/versions`)."""
+
     document: DocumentOut
     version: DocumentVersionOut
 
 
 class DocumentDetailOut(BaseModel):
+    """Detalle administrativo de un documento con su lista de versiones."""
+
     id: int
     categoria_id: Optional[int] = None
     codigo_documento: Optional[str] = None
@@ -351,27 +456,44 @@ class DocumentDetailOut(BaseModel):
 
 
 class CategoryOut(BaseModel):
+    """Categoría documental global o institucional (`GET /api/admin/categories`)."""
+
     id: int
     nombre: str
     descripcion: Optional[str] = None
     activo: bool = True
+    # institucion_id NULL indica categoría global.
     institucion_id: Optional[int] = None
     fecha_creacion: datetime
 
 
 class CategoryIn(BaseModel):
+    """Payload de creación/actualización de categoría (`POST/PUT /api/admin/categories`)."""
+
     nombre: str
     descripcion: Optional[str] = None
 
 class AdminReindexIn(BaseModel):
+    """Solicitud de reindexación (`POST /api/admin/reindex`).
+
+    Si `documento_id` es None se reindexan las versiones activas de la institución.
+    """
+
     documento_id: Optional[int] = Field(default=None)
 
 
 class AdminReindexOut(BaseModel):
+    """Resultado de la reindexación: cantidad de versiones actualizadas."""
+
     updated_versions: int
 
 
 class EscalamientoOut(BaseModel):
+    """Escalamiento a operador humano (`GET /api/admin/escalamientos`).
+
+    Se materializa sobre una notificación tipo SYSTEM/IN_APP con workflow PENDING/RESOLVED.
+    """
+
     id: int
     institucion_id: Optional[int] = None
     motivo: str

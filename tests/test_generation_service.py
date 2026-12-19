@@ -163,3 +163,24 @@ def test_generation_service_reads_provider_and_reasoning_settings(monkeypatch) -
 
     assert service.client.provider == {"order": ["Groq"], "allow_fallbacks": False}
     assert service.client.reasoning_effort == "low"
+
+
+def test_generate_voice_mode_adds_brevity_instruction_and_max_tokens(monkeypatch) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "llm_voice_max_words", 35)
+    service, fake = _make_service()
+    result = service.generate("pregunta", [_chunk(1)], voice_mode=True, max_tokens=120)
+    assert result.ok
+    system = fake.calls[-1]["messages"][0]["content"]
+    assert "máximo 35 palabras" in system
+    assert "oración corta" in system
+    assert fake.calls[-1]["max_tokens"] == 120
+
+
+def test_generate_text_mode_does_not_add_voice_instruction() -> None:
+    service, fake = _make_service()
+    service.generate("pregunta", [_chunk(1)])
+    system = fake.calls[-1]["messages"][0]["content"]
+    assert "voz alta" not in system
+    assert "palabras" not in system

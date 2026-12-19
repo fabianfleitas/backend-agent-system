@@ -1,3 +1,24 @@
+"""Servicio de anonimización/desanonimización de PII (Presidio + patrones locales).
+
+Responsabilidades:
+- Detectar PII en la pregunta del usuario antes de enviarla al proveedor LLM:
+  NER con Presidio (spaCy español), patrones locales (cédula UY/PY, teléfono
+  E.164, email) y datos del propio perfil del usuario (self-PII).
+- Reemplazar cada span por tokens deterministas `[PII_TIPO_N]` y devolver los
+  mappings token -> valor original para poder restaurar la respuesta.
+- Persistir mappings en `pii_mappings` con TTL (`pii_mapping_retention_days`).
+- Restaurar localmente los tokens en la respuesta del LLM antes de persistirla.
+
+Invariantes críticas:
+- Fail-closed: si la política PII está activa y el detector Presidio no está
+  disponible (o falla en runtime), `anonymize` devuelve `available=False` con
+  `error`; el flujo de chat debe abstenerse de llamar al proveedor externo.
+- Los tokens deben ser únicos y secuenciales por posición de aparición para
+  que la restauración sea determinista; el tipo se normaliza a mayúsculas con
+  `_normalize_type` (p. ej. `PERSON`, `EMAIL_ADDRESS`, `CI`).
+- Se excluye el falso positivo conocido de spaCy ("Necesito" etiquetado como
+  LOCATION/PERSON) sin alterar el umbral global de confianza.
+"""
 from __future__ import annotations
 
 import logging
@@ -15,6 +36,8 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class AnonymizeResult:
+    """Resultado de anonimizar un texto: texto con tokens, mappings y disponibilidad."""
+
     text: str
     mappings: List[dict] = field(default_factory=list)
     detected_count: int = 0
@@ -23,6 +46,7 @@ class AnonymizeResult:
 
 
 def _normalize_type(entity_type: str) -> str:
+    """Normaliza un tipo de entidad a `UPPER_SNAKE_CASE` para usarlo en tokens."""
     cleaned = re.sub(r"[^A-Za-z0-9]+", "_", entity_type or "UNKNOWN").strip("_")
     return cleaned.upper() or "UNKNOWN"
 
@@ -42,18 +66,33 @@ class PresidioPiiDetector:
     """Detector NER via Presidio (spaCy es). available=False si el modelo falta."""
 
     def __init__(self, model: Optional[str] = None, language: Optional[str] = None) -> None:
+        """Carga el engine de Presidio con el modelo spaCy configurado.
+
+        No lanza si el modelo/paquetes faltan: marca `available=False` y guarda
+        el error en `self.error` para que el llamador aplique fail-closed.
+        """
         self.model = model or settings.pii_nlp_model
         self.language = language or settings.pii_language
         self._engine: Any = None
         self.error: Optional[str] = None
         self.available = False
+        # Tiempo de carga única del modelo spaCy (diagnóstico de picos iniciales).
+        self.load_ms: float = 0.0
         self._load()
 
     def _load(self) -> None:
+        """Inicializa AnalyzerEngine con NlpEngineProvider (spaCy) y umbral 0.5.
+
+        Captura cualquier excepción de importación/carga del modelo y deja el
+        detector no disponible en lugar de propagar el error.
+        """
         try:
+            import time
+
             from presidio_analyzer import AnalyzerEngine
             from presidio_analyzer.nlp_engine import NlpEngineProvider
 
+            load_started = time.perf_counter()
             configuration = {
                 "nlp_engine_name": "spacy",
                 "models": [{"lang_code": self.language, "model_name": self.model}],
@@ -62,11 +101,17 @@ class PresidioPiiDetector:
             nlp_engine = provider.create_engine()
             self._engine = AnalyzerEngine(nlp_engine=nlp_engine, default_score_threshold=0.5)
             self.available = True
+            self.load_ms = (time.perf_counter() - load_started) * 1000.0
         except Exception as exc:  # noqa: BLE001
             self.error = f"{type(exc).__name__}: {exc}"
             logger.warning("PII detector unavailable model=%s: %s", self.model, self.error)
 
     def analyze(self, text: str, language: Optional[str] = None) -> List[dict]:
+        """Ejecuta NER de Presidio y devuelve detecciones `{start, end, pii_type}`.
+
+        Si el detector no está disponible retorna []. Descarta los falsos
+        positivos exactos listados en `_KNOWN_NER_FALSE_POSITIVES`.
+        """
         if not self._engine or not self.available:
             return []
         effective_language = language or self.language
@@ -88,6 +133,7 @@ _presidio_detector: Optional[PresidioPiiDetector] = None
 
 
 def get_presidio_detector() -> PresidioPiiDetector:
+    """Singleton perezoso del detector Presidio (evita recargar el modelo spaCy)."""
     global _presidio_detector
     if _presidio_detector is None:
         _presidio_detector = PresidioPiiDetector()
@@ -123,6 +169,7 @@ _LOCAL_PATTERNS: List[dict] = [
 
 
 def _analyze_local_formats(text: str) -> List[dict]:
+    """Detecta PII con regex locales (cédula UY/PY, teléfono, email)."""
     detections: List[dict] = []
     for pattern in _LOCAL_PATTERNS:
         for match in pattern["regex"].finditer(text):
@@ -133,6 +180,11 @@ def _analyze_local_formats(text: str) -> List[dict]:
 
 
 def _analyze_self_pii(text: str, user_profile: Optional[dict]) -> List[dict]:
+    """Detecta apariciones literales del email/nombre del propio usuario.
+
+    Email con flag case-insensitive; nombre completo como substring exacto.
+    Se marca como `EMAIL_ADDRESS` o `PERSON` respectivamente.
+    """
     detections: List[dict] = []
     if not user_profile:
         return detections
@@ -162,6 +214,14 @@ def _merge_detections(detections: List[dict]) -> List[dict]:
 
 
 def _apply_tokens(text: str, detections: List[dict]) -> tuple[str, List[dict]]:
+    """Reemplaza cada detección por un token `[PII_TIPO_N]` y devuelve mappings.
+
+    Los tokens usan un índice secuencial global por posición de aparición
+    (determinista para trazabilidad). Los reemplazos se aplican de atrás hacia
+    adelante para no invalidar offsets aún no procesados.
+    Retorna `(texto_anonimizado, mappings)` donde cada mapping tiene `token`,
+    `pii_type` y `original_value`.
+    """
     if not detections:
         return text, []
     ordered = sorted(detections, key=lambda d: d["start"])
@@ -193,12 +253,15 @@ def _apply_tokens(text: str, detections: List[dict]) -> tuple[str, List[dict]]:
 
 
 class PiiService:
+    """Fachada de anonimización/desanonimización y persistencia de mappings PII."""
+
     def __init__(
         self,
         detector: Optional[PresidioPiiDetector] = None,
         repository: Optional[PiiRepository] = None,
         retention_days: Optional[int] = None,
     ) -> None:
+        """Usa el detector singleton por defecto, repositorio PII y TTL configurado."""
         self.detector = detector or get_presidio_detector()
         self.repository = repository or PiiRepository()
         self.retention_days = (
@@ -207,7 +270,13 @@ class PiiService:
 
     @property
     def available(self) -> bool:
+        """True si el detector NER subyacente está cargado y disponible."""
         return bool(self.detector and self.detector.available)
+
+    @property
+    def detector_load_ms(self) -> float:
+        """Tiempo (ms) que tardó cargar el modelo NER la primera vez."""
+        return float(getattr(self.detector, "load_ms", 0.0) or 0.0)
 
     def anonymize(
         self,
@@ -215,6 +284,17 @@ class PiiService:
         user_profile: Optional[dict] = None,
         language: Optional[str] = None,
     ) -> AnonymizeResult:
+        """Anonimiza `text` combinando NER, self-PII y patrones locales.
+
+        - Texto vacío retorna resultado vacío con `available` actual.
+        - Ejecuta Presidio si está disponible; si lanza excepción marca
+          `available=False` (fail-closed) y registra el error.
+        - Fusiona detecciones (resolviendo solapamientos) y aplica tokens.
+        - NO persiste mappings (eso lo hace `persist_mappings` por separado).
+
+        Retorna `AnonymizeResult` con el texto tokenizado, mappings, conteo,
+        disponibilidad del detector y error (si lo hubo).
+        """
         if not text:
             return AnonymizeResult(text=text, available=self.available)
 
@@ -225,12 +305,17 @@ class PiiService:
             try:
                 detections = self.detector.analyze(text, language=language or settings.pii_language)
             except Exception as exc:  # noqa: BLE001
+                # Fail-closed: detector caído en runtime => available=False para
+                # que chat/voice no envíe la pregunta al proveedor externo.
                 available = False
                 error = f"{type(exc).__name__}: {exc}"
                 logger.error("PII detection failed: %s", error)
         else:
             error = getattr(self.detector, "error", None) or "presidio detector unavailable"
 
+        # Se combinan las tres fuentes aunque el NER no esté disponible: los
+        # patrones locales y self-PII siguen detectando; `available=False`
+        # fuerza igualmente el fail-closed en el flujo de chat.
         detections = _merge_detections(
             detections + _analyze_self_pii(text, user_profile) + _analyze_local_formats(text)
         )
@@ -269,6 +354,13 @@ class PiiService:
         institucion_id: Optional[int],
         expires_at: Optional[datetime] = None,
     ) -> List[dict]:
+        """Persiste mappings PII en `pii_mappings` con expiración TTL.
+
+        `expires_at` se toma explícito o se calcula como ahora + `retention_days`.
+        Efecto secundario: insert en Supabase vía `PiiRepository`. Best-effort:
+        si falla el insert loguea warning y retorna [] (no interrumpe el chat).
+        Retorna las filas insertadas.
+        """
         if not mappings:
             return []
         cutoff = expires_at or datetime.now(timezone.utc) + timedelta(days=self.retention_days)

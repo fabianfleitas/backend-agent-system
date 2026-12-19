@@ -1,5 +1,7 @@
 # RLS — Estado y decisión de diseño
 
+> Pendientes de mantenimiento: [`../../PENDIENTES.md`](../../PENDIENTES.md) (Q4).
+
 Fecha de revisión: 2026-09-20
 
 ## Estado real

@@ -70,3 +70,26 @@ def test_regenerate_route_404_sin_turno() -> None:
     app = _app(_FakeChatService(none=True))
     resp = TestClient(app).post("/api/chat/regenerate", json={"conversation_id": 99})
     assert resp.status_code == 404
+
+def test_regenerate_route_sets_server_timing() -> None:
+    assistant = {
+        "id": 9,
+        "conversacion_id": 1,
+        "rol_mensaje": "ASSISTANT",
+        "contenido_texto": "Respuesta regenerada.",
+        "fecha_envio": "2026-09-22T00:00:00Z",
+        "audit_id": None,
+    }
+    fake = _FakeChatService(
+        {
+            "conversation_id": 1,
+            "response": "Respuesta regenerada.",
+            "sources": [],
+            "audit_id": "00000000-0000-0000-0000-000000000001",
+            "assistant_message": assistant,
+        }
+    )
+    resp = TestClient(_app(fake)).post("/api/chat/regenerate", json={"conversation_id": 1})
+    assert resp.status_code == 200
+    header = resp.headers.get("server-timing", "")
+    assert "chat;dur=" in header and "total;dur=" in header

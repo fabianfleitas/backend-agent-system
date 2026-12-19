@@ -1,3 +1,22 @@
+"""Servicio de notificaciones por correo (SMTP) y registro en `notificaciones`.
+
+Responsabilidades:
+- Resolver configuración SMTP con precedencia institucional > global
+  (`_get_smtp_config`) y permitir su actualización por un admin institucional.
+- Renderizar plantillas de correo sustituyendo placeholders `{{ variable }}`.
+- Enviar correos registrando cada notificación en Supabase con estados
+  PENDING -> SENT/FAILED y soporte de idempotencia por `clave_idempotencia`.
+- Ofrecer `send_email` (con `AuthContext`), `send_automated` (sin auth, p. ej.
+  desde el webhook de Stripe) y `send_test`.
+
+Invariantes:
+- Aislamiento: un admin institucional opera solo sobre su institución; el
+  platform admin no tiene institución propia (inst=None, config global).
+- La idempotencia se verifica antes de crear/enviar: si la clave ya existe se
+  devuelve la notificación existente sin reenviar.
+- El fallo SMTP no lanza excepción: se persiste estado FAILED con el motivo.
+- El password SMTP se lee de `password_secret_ref` (o fallback `settings.smtp_password`).
+"""
 from __future__ import annotations
 
 import re
@@ -14,28 +33,40 @@ from app.repositories.email_template_repository import EmailTemplateRepository
 
 
 class NotificationService:
+    """Orquesta plantillas, SMTP y persistencia de notificaciones."""
+
     def __init__(
         self,
         notifications_repo: Optional[NotificationsRepository] = None,
         smtp_repo: Optional[SmtpConfigRepository] = None,
         templates_repo: Optional[EmailTemplateRepository] = None,
     ) -> None:
+        """Inyecta repositorios de notificaciones, config SMTP y plantillas."""
         self.notifications_repo = notifications_repo or NotificationsRepository()
         self.smtp_repo = smtp_repo or SmtpConfigRepository()
         self.templates_repo = templates_repo or EmailTemplateRepository()
 
     def _institution_id(self, auth: Optional[AuthContext]) -> Optional[int]:
+        """Extrae la institución del actor; platform admin o auth None => None."""
         if auth is not None and not auth.is_platform_admin:
             return auth.institucion_id
         return None
 
     def _get_smtp_config(self, institucion_id: Optional[int]) -> Optional[dict]:
+        """Config SMTP institucional con fallback a la configuración global (None)."""
         return self.smtp_repo.get_config(institucion_id) or self.smtp_repo.get_config(None)
 
     def get_smtp_config(self, auth: Optional[AuthContext] = None) -> Optional[dict]:
+        """Devuelve la config SMTP efectiva para el actor (inst > global)."""
         return self._get_smtp_config(self._institution_id(auth))
 
     def update_smtp_config(self, auth: AuthContext, payload) -> dict:
+        """Crea/actualiza la configuración SMTP de la institución del actor.
+
+        Lanza `PermissionError` si el actor no tiene membresía institucional
+        (p. ej. platform admin), ya que SMTP se configura por institución.
+        Efecto secundario: upsert en `smtp_config`. Retorna la config guardada.
+        """
         inst = self._institution_id(auth)
         if inst is None:
             raise PermissionError("Institution membership required to configure SMTP")
@@ -54,12 +85,19 @@ class NotificationService:
         )
 
     def list_notifications(self, auth: AuthContext) -> list[dict]:
+        """Lista notificaciones de la institución del actor ([] si no aplica)."""
         inst = self._institution_id(auth)
         if inst is None:
             return []
         return self.notifications_repo.list_by_institution(inst)
 
     def render_template(self, template: dict, data: dict) -> tuple[str, str]:
+        """Renderiza asunto y contenido reemplazando `{{ clave }}` por `data[clave]`.
+
+        Si una variable no existe en `data`, se deja el placeholder original
+        (m.group(0)) para no perder la señal de plantilla incompleta.
+        Devuelve `(asunto, contenido)` usando HTML o, si falta, texto plano.
+        """
         def _fill(value: str) -> str:
             return re.sub(r"{{\s*([a-zA-Z0-9_]+)\s*}}", lambda m: str(data.get(m.group(1), m.group(0))), value or "")
 
@@ -68,9 +106,16 @@ class NotificationService:
         return asunto, contenido
 
     def _resolve_password(self, config: dict) -> Optional[str]:
+        """Obtiene el password SMTP de la config o cae al valor de settings."""
         return (config.get("password_secret_ref") or "") or settings.smtp_password
 
     def _send_smtp(self, config: dict, to: str, subject: str, html: Optional[str], text: Optional[str]) -> None:
+        """Envía un correo vía smtplib usando la config SMTP indicada.
+
+        Soporta cifrado SSL (implicito) o STARTTLS/TLS; hace login solo si hay
+        usuario y password. Cierra la conexión en `finally`. Propaga excepciones
+        de red/autenticación al caller (`_send_email` las captura).
+        """
         password = self._resolve_password(config)
         servidor = config["servidor"]
         puerto = int(config.get("puerto") or 587)
@@ -113,6 +158,11 @@ class NotificationService:
         suscripcion_id: Optional[int] = None,
         clave_idempotencia: Optional[str] = None,
     ) -> dict:
+        """Envía un correo en nombre de la institución del actor autenticado.
+
+        Delega en `_send_email` con `institucion_id` derivado de `auth`.
+        Retorna la fila de notificación resultante (SENT/FAILED o existente).
+        """
         return self._send_email(
             self._institution_id(auth),
             destinatario=destinatario,
@@ -160,6 +210,17 @@ class NotificationService:
         suscripcion_id: Optional[int] = None,
         clave_idempotencia: Optional[str] = None,
     ) -> dict:
+        """Implementación común de envío: idempotencia, registro, SMTP y estado final.
+
+        Flujo:
+        1. Si viene `clave_idempotencia` y ya existe una notificación con esa
+           clave, la retorna sin reenviar (idempotencia para webhooks/reintentos).
+        2. Crea la notificación en estado PENDING en Supabase.
+        3. Si no hay config SMTP activa la marca FAILED ("SMTP no configurado o
+           inactivo").
+        4. Intenta el envío SMTP; en éxito marca SENT con timestamp UTC; ante
+           excepción marca FAILED con el error y retorna la notificación fallida.
+        """
         if clave_idempotencia:
             existing = self.notifications_repo.get_by_idempotency(clave_idempotencia)
             if existing:
@@ -186,12 +247,19 @@ class NotificationService:
             self._send_smtp(config, destinatario, asunto, contenido, contenido_texto)
         except Exception as exc:  # noqa: BLE001
             self.notifications_repo.mark_failed(notification["id"], str(exc))
+            # Con clave idempotente se devuelve la fila persistida (con su estado
+            # FAILED y fecha); sin clave se construye un dict mínimo de respuesta.
             return self.notifications_repo.get_by_idempotency(clave_idempotencia) if clave_idempotencia else {"id": notification["id"], "estado": "FAILED"}
 
         now = datetime.now(timezone.utc).isoformat()
         return self.notifications_repo.mark_sent(notification["id"], now)
 
     def send_test(self, auth: AuthContext, email: str, asunto: Optional[str], mensaje: Optional[str]) -> dict:
+        """Envía un correo de prueba con asunto/cuerpo por defecto y clave idempotente.
+
+        La clave incluye timestamp al segundo para permitir envíos repetidos de
+        prueba sin colisionar con envíos previos.
+        """
         subject = asunto or "Notificación de prueba"
         body = mensaje or "Este es un correo de prueba del sistema."
         return self.send_email(

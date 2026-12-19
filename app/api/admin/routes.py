@@ -1,7 +1,24 @@
+"""Rutas administrativas institucionales (prefijo `/api/admin`).
+
+Agrupa gestión documental (carga, versionado, descarga, reindexación),
+auditoría/métricas, usuarios y feedback, configuración operativa, billing
+institucional con Stripe, conversaciones institucionales y escalamientos.
+
+Guards granulares:
+- `get_admin_auth` (ADMIN|SECRETARIA): operativos (documentos, auditoría,
+  métricas, conversaciones, escalamientos).
+- `get_institution_admin_only_auth` (solo ADMIN institucional): usuarios,
+  feedback, configuración y billing/Stripe.
+
+Aislamiento multi-institución: los recursos de otra institución responden 404
+(o 403 si falta membresía institucional). Las acciones de gestión se auditan.
+"""
+
 from __future__ import annotations
 
+import json
 import uuid
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 
@@ -42,6 +59,7 @@ from app.schemas.admin import (
     SubscriptionOut,
 )
 from app.schemas.common import (
+    AdminConversationDetailOut,
     AdminConversationOut,
     AuditLogOut,
     DocumentOut,
@@ -52,10 +70,11 @@ from app.schemas.common import (
     UserOut,
     UserRole,
 )
+from app.api.conversations.serializers import message_out
 from app.schemas.system import MetricsOut
 from app.utils.csv_export import csv_response, metrics_to_csv, to_csv
 from app.services.admin_service import AdminService
-from app.services.audit_service import AuditService
+from app.services.audit_service import AuditService, attach_actors, record_action
 from app.services.conversations_service import ConversationsService
 from app.services.documents_service import DocumentsService
 from app.services.billing_service import BillingService
@@ -66,6 +85,7 @@ router = APIRouter()
 
 
 def _doc_out(d, v) -> DocumentOut:
+    """Normaliza documento+versión activa (dict o dataclass) a `DocumentOut`."""
     if isinstance(d, dict):
         version_activa = _version_out(v) if v else None
         return DocumentOut(
@@ -92,6 +112,7 @@ def _doc_out(d, v) -> DocumentOut:
 
 
 def _version_out(v) -> DocumentVersionOut:
+    """Normaliza una versión documental (dict o dataclass) a `DocumentVersionOut`."""
     if isinstance(v, dict):
         status_val = DocumentStatus(v["status"]) if v.get("status") else DocumentStatus.PENDING
         return DocumentVersionOut(
@@ -124,7 +145,12 @@ def _version_out(v) -> DocumentVersionOut:
 
 
 def _audit_out(a) -> AuditLogOut:
+    """Convierte una fila de auditoría al modelo `AuditLogOut` (compat. migración 017)."""
     if isinstance(a, dict):
+        accion = a.get("accion")
+        if accion is None and a.get("mensaje_id") is None and a.get("conversacion_id") is None:
+            # Compatibilidad con filas previas a la migración 017 (acción en respuesta_texto)
+            accion = a.get("respuesta_texto")
         return AuditLogOut(
             id=uuid.UUID(a["id"]),
             mensaje_id=a.get("mensaje_id"),
@@ -133,6 +159,16 @@ def _audit_out(a) -> AuditLogOut:
             score_contexto=float(a["score_contexto"]) if a.get("score_contexto") is not None else None,
             observaciones=a.get("observaciones"),
             fecha_evaluacion=a["fecha_evaluacion"],
+            accion=accion,
+            entidad=a.get("entidad"),
+            entidad_id=str(a["entidad_id"]) if a.get("entidad_id") is not None else None,
+            external_auth_id=a.get("external_auth_id"),
+            actor_email=a.get("actor_email"),
+            actor_nombre=a.get("actor_nombre"),
+            datos_antes=a.get("datos_antes"),
+            datos_despues=a.get("datos_despues"),
+            ip=a.get("ip"),
+            user_agent=a.get("user_agent"),
         )
     return AuditLogOut(
         id=uuid.UUID(a.id),
@@ -142,7 +178,56 @@ def _audit_out(a) -> AuditLogOut:
         score_contexto=a.score_contexto,
         observaciones=a.observaciones,
         fecha_evaluacion=a.fecha_evaluacion,
+        accion=a.accion,
+        entidad=a.entidad,
+        entidad_id=a.entidad_id,
+        external_auth_id=a.external_auth_id,
+        actor_email=a.actor_email,
+        actor_nombre=a.actor_nombre,
+        datos_antes=a.datos_antes,
+        datos_despues=a.datos_despues,
+        ip=a.ip,
+        user_agent=a.user_agent,
     )
+
+
+def _json_cell(value) -> str:
+    """Serializa celdas JSON/dict para exportación CSV legible."""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    return str(value)
+
+
+AUDIT_EXPORT_COLUMNS = [
+    "id",
+    "mensaje_id",
+    "accion",
+    "entidad",
+    "entidad_id",
+    "external_auth_id",
+    "actor_email",
+    "score_fidelidad",
+    "score_relevancia",
+    "score_contexto",
+    "observaciones",
+    "datos_antes",
+    "datos_despues",
+    "ip",
+    "fecha_evaluacion",
+]
+
+
+def _audit_export_rows(logs: list[dict]) -> list[dict]:
+    """Prepara filas de auditoría para CSV aplanando `datos_antes`/`datos_despues`."""
+    rows = []
+    for log in logs:
+        row = dict(log)
+        row["datos_antes"] = _json_cell(log.get("datos_antes"))
+        row["datos_despues"] = _json_cell(log.get("datos_despues"))
+        rows.append(row)
+    return rows
 
 
 @router.post("/documents", response_model=AdminUploadDocumentOut)
@@ -154,6 +239,13 @@ async def upload_document(
     codigo_documento: Optional[str] = Form(default=None),
     auth: AuthContext = Depends(get_admin_auth),
 ) -> AdminUploadDocumentOut:
+    """Sube un documento PDF nuevo con su primera versión y lo indexa.
+
+    Guard: staff ADMIN|SECRETARIA. Multipart: `file`, `titulo`, metadatos opcionales
+    (`descripcion`, `categoria_id`, `codigo_documento`).
+    Efectos secundarios: guarda archivo en Supabase Storage, persiste documento/
+    versión/chunks y audita `DOC_UPLOAD`.
+    """
 
     file_bytes = await file.read()
     doc, version = DocumentsService().upload_document(
@@ -178,6 +270,11 @@ def get_document(
     documento_id: int,
     auth: AuthContext = Depends(get_admin_auth),
 ) -> DocumentDetailOut:
+    """Devuelve un documento con todas sus versiones.
+
+    Guard: staff ADMIN|SECRETARIA. 404 si no existe o es de otra institución
+    (404 para no filtrar recursos ajenos).
+    """
     result = DocumentsService().get_document(documento_id, auth)
     if not result:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
@@ -199,6 +296,10 @@ def download_document(
     documento_id: int,
     auth: AuthContext = Depends(get_admin_auth),
 ) -> Response:
+    """Descarga el PDF original de la versión activa como attachment.
+
+    Guard: staff ADMIN|SECRETARIA. 404 si no existe o es de otra institución.
+    """
     result = DocumentsService().download_original(documento_id, auth)
     if not result:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
@@ -219,6 +320,11 @@ def deactivate_document(
     documento_id: int,
     auth: AuthContext = Depends(get_admin_auth),
 ) -> DocumentOut:
+    """Desactiva (soft) un documento; no borra el archivo ni las versiones.
+
+    Guard: staff ADMIN|SECRETARIA. 404 si no existe o ya está inactivo.
+    Efecto secundario: auditoría `DOC_DEACTIVATE`.
+    """
     result = DocumentsService().deactivate_document(documento_id, auth)
     if not result:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found or already inactive")
@@ -236,6 +342,11 @@ async def upload_new_version(
     file: UploadFile = File(...),
     auth: AuthContext = Depends(get_admin_auth),
 ) -> AdminUploadVersionOut:
+    """Carga una nueva versión PDF para un documento existente y la indexa.
+
+    Guard: staff ADMIN|SECRETARIA. 404 si el documento no existe o es ajeno.
+    Devuelve 201. Efectos: storage + chunks/embeddings y auditoría `DOC_VERSION`.
+    """
 
     file_bytes = await file.read()
     try:
@@ -261,6 +372,11 @@ def list_documents(
     offset: int = Query(default=0, ge=0),
     auth: AuthContext = Depends(get_admin_auth),
 ) -> PaginatedResponse[DocumentOut]:
+    """Lista los documentos de la institución del admin (paginado).
+
+    Guard: staff ADMIN|SECRETARIA. Query: `limit` (1-100), `offset`.
+    Incluye la versión activa de cada documento.
+    """
     items = DocumentsService().list_documents(auth)
     total = len(items)
     page = items[offset : offset + limit]
@@ -272,6 +388,12 @@ def list_documents(
 
 @router.post("/reindex", response_model=AdminReindexOut)
 def reindex(payload: AdminReindexIn, auth: AuthContext = Depends(get_admin_auth)) -> AdminReindexOut:
+    """Reindexa versiones activas (documento puntual o todos) con `IndexingService`.
+
+    Guard: staff ADMIN|SECRETARIA. Body: `documento_id` opcional.
+    Devuelve cantidad de versiones actualizadas. 503 si el schema de Supabase
+    carece de la columna `updated_at` requerida por el trigger; auditoría `DOC_REINDEX`.
+    """
     try:
         updated = DocumentsService().reindex(documento_id=payload.documento_id, auth=auth)
     except Exception as exc:
@@ -287,13 +409,45 @@ def reindex(payload: AdminReindexIn, auth: AuthContext = Depends(get_admin_auth)
     return AdminReindexOut(updated_versions=updated)
 
 
+def _call_audit_list(list_fn: Callable, auth, **filters) -> list[dict]:
+    """Llama al listado pasando solo filtros no nulos (compatibilidad con fakes/tests)."""
+    clean = {k: v for k, v in filters.items() if v is not None}
+    if clean:
+        return list_fn(auth, **clean)
+    return list_fn(auth)
+
+
 @router.get("/audit", response_model=PaginatedResponse[AuditLogOut])
 def get_audit(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    accion: Optional[str] = Query(default=None),
+    entidad: Optional[str] = Query(default=None),
+    entidad_id: Optional[str] = Query(default=None),
+    solo_gestion: Optional[bool] = Query(default=None),
+    desde: Optional[str] = Query(default=None),
+    hasta: Optional[str] = Query(default=None),
+    modelo: Optional[str] = Query(default=None),
     auth: AuthContext = Depends(get_admin_auth),
 ) -> PaginatedResponse[AuditLogOut]:
-    logs = AuditService().list_audit_logs(auth)
+    """Lista la auditoría de la institución del admin (paginada).
+
+    Guard: staff ADMIN|SECRETARIA. Query: paginación y filtros `accion`,
+    `entidad`, `entidad_id`, `solo_gestion`, `desde`, `hasta`, `modelo`.
+    Adjunta email/nombre del actor.
+    """
+    logs = _call_audit_list(
+        AuditService().list_audit_logs,
+        auth,
+        accion=accion,
+        entidad=entidad,
+        entidad_id=entidad_id,
+        solo_gestion=solo_gestion,
+        desde=desde,
+        hasta=hasta,
+        modelo=modelo,
+    )
+    logs = attach_actors(logs)
     total = len(logs)
     page = logs[offset : offset + limit]
     return PaginatedResponse[AuditLogOut](
@@ -308,6 +462,11 @@ def list_users(
     offset: int = Query(default=0, ge=0),
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> PaginatedResponse[UserOut]:
+    """Lista los usuarios de la institución del admin (paginado).
+
+    Guard: solo ADMIN institucional (`get_institution_admin_only_auth`).
+    Query: `limit` (1-100), `offset`.
+    """
     users = AdminService().list_users(auth)
     total = len(users)
     page = users[offset : offset + limit]
@@ -326,6 +485,12 @@ def list_feedback(
     offset: int = Query(default=0, ge=0),
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> PaginatedResponse[AdminFeedbackOut]:
+    """Lista el feedback de la institución con filtros opcionales.
+
+    Guard: solo ADMIN institucional. Query: `conversacion_id`, `message_id`,
+    `rating` (1-5), `limit`, `offset`. Excluye feedback oculto salvo indicación
+    del repositorio (`include_inactive`).
+    """
     rows = AdminService().list_feedback(
         auth,
         conversacion_id=conversacion_id,
@@ -358,6 +523,11 @@ def deactivate_feedback(
     feedback_id: int,
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> None:
+    """Oculta (soft) un feedback de la institución; no lo borra físicamente.
+
+    Guard: solo ADMIN institucional. 404 si no existe o es ajeno.
+    Devuelve 204. Auditoría `FEEDBACK_HIDE`.
+    """
     ok = AdminService().deactivate_feedback(auth=auth, feedback_id=feedback_id)
     if not ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Feedback not found or already inactive")
@@ -370,6 +540,11 @@ def list_admin_conversations(
     offset: int = Query(default=0, ge=0),
     auth: AuthContext = Depends(get_admin_auth),
 ) -> PaginatedResponse[AdminConversationOut]:
+    """Lista todas las conversaciones de la institución (vista agregada).
+
+    Guard: staff ADMIN|SECRETARIA. Query: `include_hidden` (default false),
+    `limit` (1-100), `offset`. Aislamiento por `institucion_id`.
+    """
     service = ConversationsService()
     convs = service.list_institution_conversations(auth.institucion_id, include_hidden)
     total = len(convs)
@@ -389,18 +564,69 @@ def list_admin_conversations(
     )
 
 
-@router.get("/audit/export")
-def export_audit(auth: AuthContext = Depends(get_admin_auth)) -> Response:
-    logs = AuditService().list_audit_logs(auth)
-    csv_text = to_csv(
-        logs,
-        ["id", "mensaje_id", "score_fidelidad", "score_relevancia", "score_contexto", "observaciones", "fecha_evaluacion"],
+@router.get("/conversations/{conversation_id}", response_model=AdminConversationDetailOut)
+def get_admin_conversation(
+    conversation_id: int,
+    auth: AuthContext = Depends(get_admin_auth),
+) -> AdminConversationDetailOut:
+    """Devuelve detalle institucional de una conversación con mensajes y fuentes.
+
+    Guard: staff ADMIN|SECRETARIA. 403 si el admin no tiene membresía
+    institucional; 404 si la conversación no existe o es de otra institución.
+    """
+    if auth.institucion_id is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Institution membership required")
+
+    service = ConversationsService()
+    conv = service.get_institution_conversation(conversation_id, auth.institucion_id)
+    if not conv:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
+
+    return AdminConversationDetailOut(
+        id=conv["id"],
+        title=conv["title"],
+        external_auth_id=conv.get("external_auth_id", ""),
+        messages=[message_out(m) for m in service.get_messages(conversation_id)],
     )
+
+
+@router.get("/audit/export")
+def export_audit(
+    accion: Optional[str] = Query(default=None),
+    entidad: Optional[str] = Query(default=None),
+    entidad_id: Optional[str] = Query(default=None),
+    solo_gestion: Optional[bool] = Query(default=None),
+    desde: Optional[str] = Query(default=None),
+    hasta: Optional[str] = Query(default=None),
+    modelo: Optional[str] = Query(default=None),
+    auth: AuthContext = Depends(get_admin_auth),
+) -> Response:
+    """Exporta la auditoría institucional filtrada como CSV (`audit.csv`).
+
+    Guard: staff ADMIN|SECRETARIA. Mismos filtros que `GET /audit` (sin paginar).
+    """
+    logs = _call_audit_list(
+        AuditService().list_audit_logs,
+        auth,
+        accion=accion,
+        entidad=entidad,
+        entidad_id=entidad_id,
+        solo_gestion=solo_gestion,
+        desde=desde,
+        hasta=hasta,
+        modelo=modelo,
+    )
+    logs = attach_actors(logs)
+    csv_text = to_csv(_audit_export_rows(logs), AUDIT_EXPORT_COLUMNS)
     return csv_response(csv_text, "audit.csv")
 
 
 @router.get("/comprobantes/export")
 def export_comprobantes(auth: AuthContext = Depends(get_institution_admin_only_auth)) -> Response:
+    """Exporta los comprobantes de la institución como CSV (`comprobantes.csv`).
+
+    Guard: solo ADMIN institucional.
+    """
     rows = BillingService().list_comprobantes(auth)
     csv_text = to_csv(
         rows,
@@ -411,6 +637,10 @@ def export_comprobantes(auth: AuthContext = Depends(get_institution_admin_only_a
 
 @router.get("/metrics/export")
 def export_metrics(auth: AuthContext = Depends(get_admin_auth)) -> Response:
+    """Exporta las métricas IA institucionales como CSV (`metrics.csv`).
+
+    Guard: staff ADMIN|SECRETARIA.
+    """
     m = AdminService().get_metrics(auth)
     return csv_response(metrics_to_csv(m), "metrics.csv")
 
@@ -425,6 +655,11 @@ def get_metrics(
     documento_id: Optional[int] = Query(default=None),
     granularidad: Optional[str] = Query(default="day"),
 ) -> MetricsOut:
+    """Métricas IA agregadas de la institución del admin.
+
+    Guard: staff ADMIN|SECRETARIA. Filtros opcionales: `desde`, `hasta`,
+    `categoria_id`, `modelo`, `documento_id`, `granularidad` (default `day`).
+    """
     return AdminService().get_metrics(
         auth,
         desde=desde,
@@ -438,6 +673,11 @@ def get_metrics(
 
 @router.get("/config", response_model=List[ConfigParamOut])
 def list_config(auth: AuthContext = Depends(get_institution_admin_only_auth)) -> List[ConfigParamOut]:
+    """Lista parámetros de configuración activos (institucionales + globales).
+
+    Guard: solo ADMIN institucional. Un platform admin ve solo los globales.
+    Respuesta: lista sin paginar; excluye filas con `activo=false`.
+    """
     from app.repositories.config_repository import ConfigParametersRepository
     repo = ConfigParametersRepository()
     inst_id = auth.institucion_id if not auth.is_platform_admin else None
@@ -466,6 +706,15 @@ def update_config(
     payload: ConfigParamIn,
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> ConfigParamOut:
+    """Actualiza (o crea override institucional de) un parámetro de configuración.
+
+    Guard: solo ADMIN institucional; platform admin edita filas globales.
+    403 si la fila no es `editable_desde_dashboard`; 500 si falla la escritura.
+    Efecto secundario: auditoría `CONFIG_UPDATE` con valores antes/después.
+
+    Un admin institucional nunca modifica la fila global: `set_param` crea/actualiza
+    una fila propia con `institucion_id` (override por precedencia institucional).
+    """
     # Institucional no puede editar globales (institucion_id NULL); plataforma sí puede editar globales
     from app.repositories.config_repository import ConfigParametersRepository
     repo = ConfigParametersRepository()
@@ -484,27 +733,30 @@ def update_config(
         institucion_id=auth.institucion_id if not auth.is_platform_admin else None,
         descripcion=payload.descripcion,
     )
-    # Auditoría de cambio de configuración
-    try:
-        from app.repositories.audit_repository import AuditRepository
-        audit_repo = AuditRepository()
-        audit_repo.create_audit_log(
-            conversation_id=0,
-            message_id=0,
-            external_auth_id=auth.external_auth_id,
-            respuesta_texto="CONFIG_UPDATE",
-            proveedor_ia=None,
-            modelo_ia=None,
-            tokens_input=None,
-            tokens_output=None,
-            tiempo_respuesta_ms=None,
-            observaciones=f"CONFIG_UPDATE clave={clave} tipo={payload.tipo} valor={str(payload.valor)[:200]} (global={auth.is_platform_admin})",
-            institucion_id=auth.institucion_id,
-        )
-    except Exception:
-        pass  # No bloquear actualización por fallo de auditoría
     if not result:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Update failed")
+    # Invalida la caché compartida de ConfigService para que el cambio se
+    # refleje de inmediato en los pipelines (chat/voz/retrieval).
+    from app.services.config_service import ConfigService
+    ConfigService().invalidate(clave, result.get("institucion_id"))
+    # Auditoría de cambio de configuración (antes/después)
+    record_action(
+        "CONFIG_UPDATE",
+        auth,
+        entidad="config_parametro",
+        entidad_id=clave,
+        antes={
+            "valor": existing.get("valor") if existing else None,
+            "tipo": existing.get("tipo") if existing else None,
+            "institucion_id": existing.get("institucion_id") if existing else None,
+        },
+        despues={
+            "valor": result.get("valor"),
+            "tipo": result.get("tipo"),
+            "institucion_id": result.get("institucion_id"),
+        },
+        detalle=f"clave={clave} tipo={payload.tipo} (global={auth.is_platform_admin})",
+    )
     return ConfigParamOut(
         id=result.get("id"),
         institucion_id=result.get("institucion_id"),
@@ -526,6 +778,10 @@ def get_subscription_history(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> PaginatedResponse[SubscriptionHistoryOut]:
+    """Historial de suscripciones de la institución (paginado).
+
+    Guard: solo ADMIN institucional. Query: `limit` (1-100), `offset`.
+    """
     from app.services.billing_service import BillingService
     items = BillingService().get_subscription_history(auth)
     total = len(items)
@@ -539,6 +795,10 @@ def get_subscription_history(
 def get_subscription(
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> SubscriptionOut:
+    """Suscripción actual de la institución junto con su plan.
+
+    Guard: solo ADMIN institucional. 404 si la institución no tiene suscripción.
+    """
     from app.services.billing_service import BillingService
     sub = BillingService().get_subscription(auth)
     if not sub:
@@ -583,6 +843,10 @@ def get_subscription(
 def get_plan(
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> PlanOut:
+    """Plan vigente asociado a la suscripción de la institución.
+
+    Guard: solo ADMIN institucional. 404 si no hay plan/suscripción.
+    """
     from app.services.billing_service import BillingService
     plan = BillingService().get_plan_for_subscription(auth)
     if not plan:
@@ -611,6 +875,10 @@ def get_plan(
 def list_plans(
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> list[PlanOut]:
+    """Lista los planes disponibles que el admin institucional puede contratar.
+
+    Guard: solo ADMIN institucional. Respuesta: lista sin paginar.
+    """
     plans = BillingService().list_plans_for_admin()
     return [
         PlanOut(
@@ -641,6 +909,10 @@ def list_pagos(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> PaginatedResponse[PagoOut]:
+    """Lista los pagos de la institución del admin (paginado).
+
+    Guard: solo ADMIN institucional. Query: `limit` (1-100), `offset`.
+    """
     from app.services.billing_service import BillingService
     rows = BillingService().list_pagos(auth)
     total = len(rows)
@@ -669,6 +941,12 @@ def sync_plan_with_stripe(
     payload: StripePlanSyncIn,
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> StripePlanSyncOut:
+    """Sincroniza un plan local con Stripe (crea/actualiza product y price).
+
+    Guard: solo ADMIN institucional. 503 si Stripe no está configurado; 404 si
+    el plan no existe. Efectos secundarios: llamadas a Stripe, actualización de
+    `stripe_product_id`/`stripe_price_id` y auditoría `BILLING_SYNC_PLAN`.
+    """
     service = get_stripe_agent_service()
     if not service.configured:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Stripe is not configured")
@@ -734,6 +1012,12 @@ def create_subscription_with_stripe(
     payload: SubscriptionCreateIn,
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> SubscriptionCreateOut:
+    """Crea una suscripción Stripe para la institución con el `plan_id` indicado.
+
+    Guard: solo ADMIN institucional. Errores: 403 sin permiso institucional,
+    404 plan no encontrado, 503 Stripe no configurado/error operativo.
+    Efectos secundarios: Stripe + persistencia local + auditoría `BILLING_CREATE_SUBSCRIPTION`.
+    """
     try:
         subscription = BillingService().create_subscription_for_institution(auth, payload.plan_id)
     except PermissionError as exc:
@@ -760,6 +1044,11 @@ def cancel_subscription_with_stripe(
     payload: SubscriptionCancelIn,
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> SubscriptionActionOut:
+    """Cancela la suscripción Stripe de la institución (inmediata o al fin del período).
+
+    Guard: solo ADMIN institucional. Errores: 403/404/503.
+    Efectos: Stripe + persistencia + auditoría `BILLING_CANCEL`.
+    """
     try:
         updated = BillingService().cancel_subscription_for_institution(auth, cancel_at_period_end=payload.cancel_at_period_end)
     except PermissionError as exc:
@@ -783,6 +1072,11 @@ def create_checkout_session(
     payload: CheckoutSessionIn,
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> CheckoutSessionOut:
+    """Crea una sesión de Stripe Checkout para contratar un plan.
+
+    Guard: solo ADMIN institucional. Body: `plan_id`, `success_url`, `cancel_url`.
+    Devuelve URL y `session_id`. Efectos: Stripe + auditoría `BILLING_CHECKOUT`.
+    """
     session = BillingService().create_checkout_session_for_institution(
         auth, payload.plan_id, payload.success_url, payload.cancel_url
     )
@@ -793,6 +1087,11 @@ def create_checkout_session(
 def get_stripe_subscription(
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> StripeSubscriptionOut:
+    """Consulta en Stripe el estado de la suscripción de la institución.
+
+    Guard: solo ADMIN institucional. Errores: 403, 404 (sin suscripción),
+    503 (Stripe no configurado) y 502 si Stripe SDK falla (para no romper CORS).
+    """
     try:
         result = BillingService().get_stripe_subscription(auth)
     except PermissionError as exc:
@@ -822,6 +1121,11 @@ def get_stripe_subscription(
 def reactivate_subscription_with_stripe(
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> SubscriptionActionOut:
+    """Reactiva una suscripción cancelada al fin del período.
+
+    Guard: solo ADMIN institucional. Errores: 403/404/503.
+    Efectos: Stripe + persistencia + auditoría `BILLING_REACTIVATE`.
+    """
     try:
         updated = BillingService().reactivate_subscription_for_institution(auth)
     except PermissionError as exc:
@@ -845,6 +1149,11 @@ def create_portal_session(
     payload: StripePortalSessionIn,
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> StripePortalSessionOut:
+    """Crea una sesión del Customer Portal de Stripe para gestionar el billing.
+
+    Guard: solo ADMIN institucional. Body: `return_url`.
+    Efectos: llamada a Stripe + auditoría `BILLING_PORTAL`.
+    """
     result = BillingService().create_billing_portal_session(auth, return_url=payload.return_url)
     return StripePortalSessionOut(
         url=result.get("url"),
@@ -858,6 +1167,12 @@ def change_plan_with_stripe(
     payload: SubscriptionChangePlanIn,
     auth: AuthContext = Depends(get_institution_admin_only_auth),
 ) -> SubscriptionChangePlanOut:
+    """Cambia el plan de la suscripción activa en Stripe.
+
+    Guard: solo ADMIN institucional. Body: `plan_id`.
+    Efectos: Stripe + persistencia + auditoría `BILLING_CHANGE_PLAN`; puede
+    devolver `client_secret` si el prorrateo genera un pago pendiente.
+    """
     updated = BillingService().change_subscription_plan(auth, payload.plan_id)
     latest_invoice = updated.get("latest_invoice") or {}
     payment_intent = latest_invoice.get("payment_intent") or {}
@@ -876,6 +1191,10 @@ def list_comprobantes(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> PaginatedResponse[ComprobanteOut]:
+    """Lista los comprobantes de la institución del admin (paginado).
+
+    Guard: solo ADMIN institucional. Query: `limit` (1-100), `offset`.
+    """
     from app.services.billing_service import BillingService
     rows = BillingService().list_comprobantes(auth)
     total = len(rows)
@@ -909,6 +1228,11 @@ def list_escalamientos(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> PaginatedResponse[EscalamientoOut]:
+    """Lista los escalamientos a operador humano de la institución.
+
+    Guard: staff ADMIN|SECRETARIA. Query: `estado` (workflow PENDING/RESOLVED),
+    `limit`, `offset`. Reutiliza la tabla `notificaciones` con `datos` jsonb.
+    """
     from app.services.handoff_service import HandoffService
     rows = HandoffService().list_escalamientos(
         institucion_id=auth.institucion_id,
@@ -943,6 +1267,11 @@ def resolve_escalamiento(
     notification_id: int,
     auth: AuthContext = Depends(get_admin_auth),
 ) -> EscalamientoOut:
+    """Marca un escalamiento como RESOLVED registrando al staff que lo resolvió.
+
+    Guard: staff ADMIN|SECRETARIA. 404 si no existe o no es accesible.
+    Efecto secundario: actualiza workflow y audita `ESCALAMIENTO_RESOLVE`.
+    """
     from app.services.handoff_service import HandoffService
     updated = HandoffService().resolve_escalation(
         notification_id=notification_id,
@@ -951,6 +1280,19 @@ def resolve_escalamiento(
     if not updated:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Escalamiento not found")
     datos = updated.get("datos") or {}
+    record_action(
+        "ESCALAMIENTO_RESOLVE",
+        auth,
+        entidad="escalamiento",
+        entidad_id=notification_id,
+        antes={"workflow_estado": "PENDING"},
+        despues={
+            "workflow_estado": datos.get("workflow_estado", "RESOLVED"),
+            "resolved_by": datos.get("resolved_by"),
+            "resolved_at": datos.get("resolved_at"),
+        },
+        detalle=f"notification_id={notification_id}",
+    )
     return EscalamientoOut(
         id=updated.get("id"),
         institucion_id=updated.get("institucion_id"),

@@ -21,7 +21,7 @@ class FakeChatService:
         self.result = result
         self.calls: list[dict] = []
 
-    def answer_voice_query(self, auth, conversation_id: int, transcription: str):
+    def answer_voice_query(self, auth, conversation_id: int, transcription: str, background_tasks=None):
         self.calls.append({"conversation_id": conversation_id, "transcription": transcription})
         if self.result is None:
             return None
@@ -190,10 +190,10 @@ def test_voice_with_stt_enabled_transcribes_and_persists(monkeypatch) -> None:
     body = resp.json()
     assert body["transcription"] == "¿Cuáles son los requisitos para matricularme?"
     assert body["sources"] == []
-    assert body["audio_interaction"]["transcription_model"] == "fake-whisper"
-    assert body["audio_interaction"]["duracion_segundos"] == 2.5
+    # La persistencia de audio corre en background (ya ejecutada por TestClient):
     assert audio.calls[0]["transcription_model"] == "fake-whisper"
     assert audio.calls[0]["duracion_segundos"] == 2.5
+    assert body["audio_interaction"] is None
     assert len(transcription.calls) == 1
     assert audit.actions[0]["action"] == "VOICE_EXTERNAL_PROCESSING_CONSENT"
     receipt = json.loads(audit.actions[0]["detalle"])
@@ -201,6 +201,10 @@ def test_voice_with_stt_enabled_transcribes_and_persists(monkeypatch) -> None:
     assert receipt["scope"] == ["audio_to_stt", "response_text_to_tts"]
     assert receipt["stt_enabled"] is True
     assert receipt["tts_enabled"] is False
+    # Server-Timing expone el desglose por etapa (ms) para DevTools > Network.
+    server_timing = resp.headers.get("server-timing", "")
+    for stage in ("audio_read", "stt", "chat", "tts", "store", "total"):
+        assert f"{stage};dur=" in server_timing
 
 
 @pytest.mark.parametrize("consent", [False, None])
@@ -252,6 +256,16 @@ def test_voice_fails_closed_when_consent_audit_cannot_be_written(monkeypatch) ->
     assert transcription.calls == []
 
 
+def test_voice_emits_slow_stage_warning(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(settings, "stt_enabled", True)
+    monkeypatch.setattr(settings, "slow_stage_warn_ms", 0.000001)
+    app = _configure(FakeChatService(_result()), FakeTranscriptionService(), FakeAudioService())
+    with caplog.at_level("WARNING", logger="app.core.timing"):
+        resp = _post(_client(app))
+    assert resp.status_code == 200
+    assert any("slow_stage" in record.message for record in caplog.records)
+
+
 def test_voice_with_stt_disabled_uses_mock(monkeypatch) -> None:
     monkeypatch.setattr(settings, "stt_enabled", False)
     audio = FakeAudioService()
@@ -260,7 +274,8 @@ def test_voice_with_stt_disabled_uses_mock(monkeypatch) -> None:
     assert resp.status_code == 200
     body = resp.json()
     assert body["transcription"] == "MOCK: transcripción simulada del audio"
-    assert body["audio_interaction"]["transcription_model"] is None
+    assert body["audio_interaction"] is None
+    assert audio.calls[0]["transcription_model"] is None
 
 
 def test_voice_stt_failure_returns_503(monkeypatch) -> None:
@@ -300,8 +315,13 @@ def test_voice_tts_enabled_synthesizes_response_audio(monkeypatch) -> None:
     app = _configure(FakeChatService(_result()), FakeTranscriptionService(), audio)
     resp = _post(_client(app))
     assert resp.status_code == 200
+    body = resp.json()
     assert audio.calls[0]["response_audio_bytes"] == b"ID3-mp3-bytes"
     assert audio.calls[0]["response_content_type"] == "audio/mpeg"
+    # El audio TTS viaja inline en base64 para evitar el segundo GET.
+    import base64
+    assert base64.b64decode(body["audio_base64"]) == b"ID3-mp3-bytes"
+    assert body["audio_content_type"] == "audio/mpeg"
 
 
 def test_voice_tts_failure_graceful_and_audit_note(monkeypatch) -> None:

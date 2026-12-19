@@ -1,5 +1,9 @@
 # Plan maestro de validación técnica y evidencia
 
+> Pendientes activos: [`../../PENDIENTES.md`](../../PENDIENTES.md). Plan de pruebas: [`../../PRUEBAS_PENDIENTES.md`](../../PRUEBAS_PENDIENTES.md). Este documento
+> conserva el plan, los resultados y las limitaciones; no es una lista de tareas
+> paralela.
+
 **Estado al 2026-11-08.** Este documento separa el plan, los trabajos locales
 realizados y las mediciones que siguen pendientes. Una prueba unitaria o un smoke
 local no demuestra capacidad de producción.

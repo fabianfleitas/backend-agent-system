@@ -1,3 +1,18 @@
+"""Cliente Text-to-Speech (TTS) compatible OpenAI apuntando a OpenRouter.
+
+Propósito:
+- Definir ``TTSClient`` (protocolo) e ``OpenAICompatibleTTSClient`` que
+  sintetiza la respuesta de texto a audio vía ``/audio/speech`` y devuelve
+  ``TTSResponse`` con bytes, modelo y content-type.
+
+Comportamiento e invariantes:
+- ``synthesize`` captura cualquier error del proveedor y devuelve
+  ``TTSResponse(ok=False, audio_bytes=b"", error=...)``: la voz degrada
+  gracefully y el service registra ``TTS_FAILED`` en observaciones.
+- El mapeo de ``response_format`` a MIME usa ``_CONTENT_TYPES``; si el formato
+  no está mapeado cae a ``audio/mpeg``.
+- El import de ``openai`` y la creación del cliente son perezosos.
+"""
 from __future__ import annotations
 
 import logging
@@ -10,6 +25,11 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class TTSResponse:
+    """Resultado de una síntesis de voz.
+
+    ``ok=False`` señala fallo del proveedor (``audio_bytes=b""``, ``error``).
+    """
+
     audio_bytes: bytes
     model: str
     content_type: str
@@ -19,10 +39,15 @@ class TTSResponse:
 
 
 class TTSClient(Protocol):
+    """Protocolo de clientes de síntesis de voz."""
+
     def synthesize(self, text: str) -> TTSResponse: ...
 
 
 class OpenAICompatibleTTSClient:
+    """Cliente TTS contra un endpoint compatible OpenAI (OpenRouter)."""
+
+    # MIME por formato de salida solicitado a /audio/speech.
     _CONTENT_TYPES = {
         "mp3": "audio/mpeg",
         "pcm": "audio/pcm",
@@ -49,10 +74,11 @@ class OpenAICompatibleTTSClient:
         self._client: Optional[Any] = None
 
     def _get_client(self) -> Any:
-        if self._client is None:
-            import openai
+        """Retorna el cliente OpenAI subyacente compartido (keep-alive por proceso)."""
+        from app.integrations.openai_pool import get_shared_openai_client
 
-            self._client = openai.OpenAI(
+        if self._client is None:
+            self._client = get_shared_openai_client(
                 api_key=self.api_key,
                 base_url=self.base_url,
                 timeout=self.timeout,
@@ -61,6 +87,18 @@ class OpenAICompatibleTTSClient:
         return self._client
 
     def synthesize(self, text: str) -> TTSResponse:
+        """Sintetiza ``text`` a audio mediante ``audio/speech.create``.
+
+        Args:
+            text: Texto a sintetizar (el llamador debe respetar
+                ``tts_max_input_chars`` antes de invocar).
+
+        Returns:
+            ``TTSResponse`` con bytes de audio y ``content_type``; con
+            ``ok=False`` si el proveedor falla (excepción capturada).
+
+        Efectos secundarios: llamada HTTP externa (con costo) y log INFO en éxito.
+        """
         start = time.perf_counter()
         try:
             response = self._get_client().audio.speech.create(

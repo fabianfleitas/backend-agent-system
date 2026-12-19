@@ -1,3 +1,11 @@
+"""Ruta pública del webhook de Stripe (prefijo `/api/billing`).
+
+Única ruta de billing sin JWT: Stripe llama directamente y la autenticidad se
+valida con la firma `Stripe-Signature` (`verify_webhook_event`). Está exenta
+del rate limiter in-memory y delega el procesamiento idempotente en
+`StripeWebhookService`.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -17,6 +25,13 @@ async def stripe_webhook(
     request: Request,
     stripe_signature: str = Header(default="", alias="Stripe-Signature"),
 ) -> dict:
+    """Recibe y procesa eventos de Stripe (checkout, suscripciones, pagos).
+
+    Público sin JWT (exento de rate limit), autenticado por firma HMAC de Stripe.
+    Errores: 400 si falta o es inválida la firma; 503 si Stripe no está configurado.
+    Efectos secundarios: actualiza suscripciones/pagos, crea comprobantes y envía
+    el correo de comprobante de forma idempotente (`stripe_eventos`).
+    """
     if not stripe_signature:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing Stripe-Signature header")
 

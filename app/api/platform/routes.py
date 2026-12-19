@@ -1,3 +1,12 @@
+"""Rutas de administración global / platform admin (prefijo `/api/platform`).
+
+Todas las rutas exigen `get_platform_admin_auth` (`is_platform_admin`); sin
+bypass institucional. Gestionan instituciones, membresías, usuarios globales,
+platform admins, planes, métricas/auditoría globales y lectura de billing de
+todas las instituciones. Las escrituras registran auditoría con institución
+nula; los DELETE son desactivaciones soft.
+"""
+
 from __future__ import annotations
 
 from typing import Optional
@@ -36,6 +45,7 @@ def _get_plat_service() -> PlatformService:
 
 
 def _log_platform_action(action: str, auth: AuthContext, detalle: Optional[str] = None) -> None:
+    """Registra una acción global en auditoría; un fallo de auditoría no corta la respuesta."""
     try:
         AuditRepository().log_action(
             action,
@@ -48,6 +58,7 @@ def _log_platform_action(action: str, auth: AuthContext, detalle: Optional[str] 
 
 
 def _plan_out(p: dict) -> PlanOut:
+    """Mapea una fila de `planes` al esquema `PlanOut`."""
     return PlanOut(
         id=p.get("id"),
         codigo=p.get("codigo"),
@@ -67,6 +78,7 @@ def _plan_out(p: dict) -> PlanOut:
 
 
 def _institution_out(i: dict) -> InstitutionOut:
+    """Mapea una fila de `instituciones` al esquema `InstitutionOut`."""
     return InstitutionOut(
         id=i.get("id"),
         codigo=i.get("codigo"),
@@ -90,6 +102,10 @@ def list_institutions(
     activo: bool = Query(default=True),
     service: PlatformService = Depends(_get_plat_service),
 ) -> list[InstitutionOut]:
+    """Lista instituciones de la plataforma filtrando por estado `activo` (default true).
+
+    Guard: platform admin. Respuesta: lista sin paginar.
+    """
     rows = service.list_institutions(activo=activo)
     return [_institution_out(r) for r in rows]
 
@@ -100,6 +116,10 @@ def get_institution(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> InstitutionOut:
+    """Obtiene una institución por id.
+
+    Guard: platform admin. 404 si no existe.
+    """
     row = service.get_institution(institucion_id)
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Institution not found")
@@ -112,6 +132,10 @@ def create_institution(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> InstitutionOut:
+    """Crea una institución nueva. Guard: platform admin. Devuelve 201.
+
+    Efecto secundario: auditoría `PLATFORM_INSTITUTION_CREATE`.
+    """
     row = service.create_institution(**payload.model_dump())
     _log_platform_action("PLATFORM_INSTITUTION_CREATE", auth, f"institucion_id={row.get('id')} nombre={row.get('nombre')}")
     return _institution_out(row)
@@ -124,6 +148,10 @@ def update_institution(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> InstitutionOut:
+    """Actualiza los datos de una institución.
+
+    Guard: platform admin. 404 si no existe. Auditoría `PLATFORM_INSTITUTION_UPDATE`.
+    """
     row = service.update_institution(institucion_id, **payload.model_dump())
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Institution not found")
@@ -137,6 +165,11 @@ def deactivate_institution(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> None:
+    """Desactiva (soft, `activo=false`) una institución.
+
+    Guard: platform admin. 404 si no existe. Devuelve 204.
+    Auditoría `PLATFORM_INSTITUTION_DEACTIVATE`.
+    """
     row = service.deactivate_institution(institucion_id)
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Institution not found")
@@ -149,6 +182,10 @@ def list_members(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> list[MemberOut]:
+    """Lista las membresías de una institución (incluye datos del usuario embebidos).
+
+    Guard: platform admin.
+    """
     rows = service.list_members(institucion_id)
     return [
         MemberOut(
@@ -171,6 +208,11 @@ def add_member(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> MemberOut:
+    """Agrega una membresía institucional (ADMIN|SECRETARIA|ESTUDIANTE).
+
+    Guard: platform admin. 409 si el usuario ya es miembro/alta duplicada.
+    Devuelve 201. Auditoría `PLATFORM_MEMBER_ADD`.
+    """
     try:
         row = service.add_member(institucion_id, payload.external_auth_id, payload.tipo_miembro)
     except ValueError as exc:
@@ -196,6 +238,10 @@ def deactivate_member(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> None:
+    """Desactiva (soft) una membresía institucional. Guard: platform admin.
+
+    Devuelve 204. Auditoría `PLATFORM_MEMBER_DEACTIVATE`.
+    """
     service.deactivate_member(member_id)
     _log_platform_action("PLATFORM_MEMBER_DEACTIVATE", auth, f"member_id={member_id} institucion_id={institucion_id}")
 
@@ -207,6 +253,10 @@ def list_users(
     offset: int = Query(default=0, ge=0),
     service: PlatformService = Depends(_get_plat_service),
 ) -> PaginatedResponse[UserOut]:
+    """Lista todos los usuarios de la plataforma (global, paginado).
+
+    Guard: platform admin. Query: `limit` (1-100), `offset`.
+    """
     users = service.list_users(auth)
     total = len(users)
     page = users[offset : offset + limit]
@@ -222,6 +272,11 @@ def create_user(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> UserOut:
+    """Crea un usuario global y, opcionalmente, su membresía institucional.
+
+    Guard: platform admin. 404 si la institución referenciada no existe; 409 si
+    el usuario ya existe. Devuelve 201. Auditoría `PLATFORM_USER_CREATE`.
+    """
     try:
         row = service.create_user(**payload.model_dump())
     except ValueError as exc:
@@ -238,6 +293,11 @@ def deactivate_user(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> None:
+    """Desactiva en cascada (soft) un usuario global, sus membresías y su flag de platform admin.
+
+    Guard: platform admin. 404 si no existe. Devuelve 204.
+    Auditoría `PLATFORM_USER_DEACTIVATE`.
+    """
     if not service.deactivate_user(external_auth_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     _log_platform_action("PLATFORM_USER_DEACTIVATE", auth, f"external_auth_id={external_auth_id}")
@@ -248,6 +308,7 @@ def list_platform_admins(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> list[PlatformAdminOut]:
+    """Lista los platform admins registrados. Guard: platform admin."""
     rows = service.list_platform_admins()
     return [
         PlatformAdminOut(
@@ -267,6 +328,11 @@ def grant_platform_admin(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> PlatformAdminOut:
+    """Concede acceso de platform admin (upsert soft). Guard: platform admin.
+
+    404 si el usuario no existe; 409 si el alta es inválida/duplicada.
+    Devuelve 201. Auditoría `PLATFORM_ADMIN_GRANT`.
+    """
     try:
         row = service.grant_platform_admin(payload.external_auth_id)
     except ValueError as exc:
@@ -286,6 +352,11 @@ def revoke_platform_admin(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> None:
+    """Revoca (soft, `is_active=false`) un platform admin.
+
+    Guard: platform admin. 404 si no existe. Devuelve 204.
+    Auditoría `PLATFORM_ADMIN_REVOKE`.
+    """
     if not service.revoke_platform_admin(external_auth_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Platform admin not found")
     _log_platform_action("PLATFORM_ADMIN_REVOKE", auth, f"external_auth_id={external_auth_id}")
@@ -302,7 +373,20 @@ def get_metrics(
     granularidad: Optional[str] = Query(default="day"),
     service: PlatformService = Depends(_get_plat_service),
 ) -> MetricsOut:
+    """Métricas IA agregadas de toda la plataforma.
+
+    Guard: platform admin. Filtros opcionales: `desde`, `hasta`, `categoria_id`,
+    `modelo`, `documento_id`, `granularidad` (default `day`).
+    """
     return service.get_metrics(auth, desde=desde, hasta=hasta, categoria_id=categoria_id, modelo=modelo, documento_id=documento_id, granularidad=granularidad)
+
+
+def _list_platform_audit(service, auth, **filters) -> list[dict]:
+    """Llama al listado pasando solo filtros no nulos (compatibilidad con fakes)."""
+    clean = {k: v for k, v in filters.items() if v is not None}
+    if clean:
+        return service.list_audit_logs(auth, **clean)
+    return service.list_audit_logs(auth)
 
 
 @router.get("/audit", response_model=PaginatedResponse[AuditLogOut])
@@ -313,9 +397,32 @@ def get_audit(
     desde: Optional[str] = Query(default=None),
     hasta: Optional[str] = Query(default=None),
     modelo: Optional[str] = Query(default=None),
+    accion: Optional[str] = Query(default=None),
+    entidad: Optional[str] = Query(default=None),
+    entidad_id: Optional[str] = Query(default=None),
+    solo_gestion: Optional[bool] = Query(default=None),
     service: PlatformService = Depends(_get_plat_service),
 ) -> PaginatedResponse[AuditLogOut]:
-    logs = service.list_audit_logs(auth, desde=desde, hasta=hasta, modelo=modelo)
+    """Lista la auditoría global de la plataforma (paginada).
+
+    Guard: platform admin. Query: paginación (`limit`/`offset`) y filtros
+    `desde`, `hasta`, `modelo`, `accion`, `entidad`, `entidad_id`, `solo_gestion`.
+    Adjunta email/nombre del actor.
+    """
+    from app.services.audit_service import attach_actors
+
+    logs = _list_platform_audit(
+        service,
+        auth,
+        desde=desde,
+        hasta=hasta,
+        modelo=modelo,
+        accion=accion,
+        entidad=entidad,
+        entidad_id=entidad_id,
+        solo_gestion=solo_gestion,
+    )
+    logs = attach_actors(logs)
     total = len(logs)
     page = logs[offset : offset + limit]
     return PaginatedResponse[AuditLogOut](
@@ -325,13 +432,44 @@ def get_audit(
 
 
 @router.get("/audit/export")
-def export_audit_platform(auth: AuthContext = Depends(get_platform_admin_auth)) -> Response:
-    logs = _get_plat_service().list_audit_logs(auth)
-    return csv_response(to_csv(logs, ["id", "mensaje_id", "score_fidelidad", "score_relevancia", "score_contexto", "observaciones", "fecha_evaluacion"]), "audit.csv")
+def export_audit_platform(
+    auth: AuthContext = Depends(get_platform_admin_auth),
+    desde: Optional[str] = Query(default=None),
+    hasta: Optional[str] = Query(default=None),
+    modelo: Optional[str] = Query(default=None),
+    accion: Optional[str] = Query(default=None),
+    entidad: Optional[str] = Query(default=None),
+    entidad_id: Optional[str] = Query(default=None),
+    solo_gestion: Optional[bool] = Query(default=None),
+) -> Response:
+    """Exporta la auditoría global filtrada como CSV (`audit.csv`).
+
+    Guard: platform admin. Mismos filtros que `GET /audit` (sin paginar).
+    """
+    from app.api.admin.routes import AUDIT_EXPORT_COLUMNS, _audit_export_rows
+    from app.services.audit_service import attach_actors
+
+    logs = _list_platform_audit(
+        _get_plat_service(),
+        auth,
+        desde=desde,
+        hasta=hasta,
+        modelo=modelo,
+        accion=accion,
+        entidad=entidad,
+        entidad_id=entidad_id,
+        solo_gestion=solo_gestion,
+    )
+    logs = attach_actors(logs)
+    return csv_response(to_csv(_audit_export_rows(logs), AUDIT_EXPORT_COLUMNS), "audit.csv")
 
 
 @router.get("/comprobantes/export")
 def export_comprobantes_platform(auth: AuthContext = Depends(get_platform_admin_auth)) -> Response:
+    """Exporta todos los comprobantes de la plataforma como CSV (`comprobantes.csv`).
+
+    Guard: platform admin.
+    """
     from app.repositories.billing_repository import BillingRepository
     rows = BillingRepository().list_comprobantes()
     return csv_response(to_csv(rows, ["id", "institucion_id", "pago_id", "tipo_comprobante", "numero", "estado", "importe", "moneda", "referencia_externa", "fecha_emision"]), "comprobantes.csv")
@@ -339,6 +477,7 @@ def export_comprobantes_platform(auth: AuthContext = Depends(get_platform_admin_
 
 @router.get("/metrics/export")
 def export_metrics_platform(auth: AuthContext = Depends(get_platform_admin_auth)) -> Response:
+    """Exporta las métricas globales como CSV (`metrics.csv`). Guard: platform admin."""
     m = _get_plat_service().get_metrics(auth)
     return csv_response(metrics_to_csv(m), "metrics.csv")
 
@@ -349,6 +488,10 @@ def list_plans(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> list[PlanOut]:
+    """Lista todos los planes de la plataforma (activos e inactivos).
+
+    Guard: platform admin. Lectura directa desde billing repository.
+    """
     from app.repositories.billing_repository import BillingRepository
     rows = BillingRepository().list_planes()
     return [
@@ -377,6 +520,10 @@ def create_plan(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> PlanOut:
+    """Crea un plan de suscripción. Guard: platform admin. Devuelve 201.
+
+    Auditoría `PLATFORM_PLAN_CREATE`.
+    """
     row = service.create_plan(**payload.model_dump())
     _log_platform_action("PLATFORM_PLAN_CREATE", auth, f"plan_id={row.get('id')} codigo={row.get('codigo')}")
     return _plan_out(row)
@@ -389,6 +536,10 @@ def update_plan(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> PlanOut:
+    """Actualiza un plan existente. Guard: platform admin.
+
+    404 si no existe. Auditoría `PLATFORM_PLAN_UPDATE`.
+    """
     row = service.update_plan(plan_id, **payload.model_dump())
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
@@ -402,6 +553,10 @@ def deactivate_plan(
     auth: AuthContext = Depends(get_platform_admin_auth),
     service: PlatformService = Depends(_get_plat_service),
 ) -> None:
+    """Desactiva (soft, `activo=false`) un plan. Guard: platform admin.
+
+    404 si no existe. Devuelve 204. Auditoría `PLATFORM_PLAN_DEACTIVATE`.
+    """
     row = service.deactivate_plan(plan_id)
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found")
@@ -415,6 +570,10 @@ def list_subscriptions_platform(
     offset: int = Query(default=0, ge=0),
     service: PlatformService = Depends(_get_plat_service),
 ) -> PaginatedResponse[SubscriptionOut]:
+    """Lista las suscripciones de todas las instituciones (paginado).
+
+    Guard: platform admin. Query: `limit` (1-100), `offset`.
+    """
     from app.repositories.billing_repository import BillingRepository
     rows = BillingRepository().list_subscriptions()
     total = len(rows)
@@ -451,6 +610,10 @@ def list_pagos_platform(
     offset: int = Query(default=0, ge=0),
     service: PlatformService = Depends(_get_plat_service),
 ) -> PaginatedResponse[PagoOut]:
+    """Lista los pagos globales de la plataforma (paginado).
+
+    Guard: platform admin. Query: `limit` (1-100), `offset`.
+    """
     from app.repositories.billing_repository import BillingRepository
     rows = BillingRepository().list_pagos()
     total = len(rows)
@@ -481,6 +644,10 @@ def list_comprobantes_platform(
     offset: int = Query(default=0, ge=0),
     service: PlatformService = Depends(_get_plat_service),
 ) -> PaginatedResponse[ComprobanteOut]:
+    """Lista los comprobantes globales de la plataforma (paginado).
+
+    Guard: platform admin. Query: `limit` (1-100), `offset`.
+    """
     from app.repositories.billing_repository import BillingRepository
     rows = BillingRepository().list_comprobantes()
     total = len(rows)

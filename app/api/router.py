@@ -1,3 +1,17 @@
+"""Router agregador principal montado bajo ``settings.api_prefix`` (``/api``).
+
+Centraliza el registro de los sub-routers por dominio con sus prefijos y tags
+OpenAPI. Los guards de autenticación/rol y el aislamiento por institución viven
+en cada router de dominio y se resuelven en sus dependencias, no aquí.
+
+Mapa de montaje:
+- ``/api/public``      → endpoints públicos (solicitudes de acceso, sin auth)
+- ``/api/chat``        → texto, voz, regenerate, feedback, audio
+- ``/api/conversations`` → historial del estudiante
+- ``/api/admin``       → admin institucional, categorías, notificaciones, plantillas
+- ``/api/billing``     → webhook Stripe
+- ``/api/platform``    → administración global (platform admin)
+"""
 from fastapi import APIRouter
 
 from app.api.admin.routes import router as admin_router
@@ -16,6 +30,7 @@ router.include_router(public_router, prefix="/public", tags=["public"])
 router.include_router(chat_router, prefix="/chat", tags=["chat"])
 router.include_router(conversations_router, prefix="/conversations", tags=["conversations"])
 router.include_router(admin_router, prefix="/admin", tags=["admin"])
+# Categorías/notificaciones/plantillas comparten el prefijo /admin con su propio tag.
 router.include_router(categories_router, prefix="/admin", tags=["categories"])
 router.include_router(notifications_router, prefix="/admin", tags=["notifications"])
 router.include_router(email_templates_router, prefix="/admin", tags=["email_templates"])

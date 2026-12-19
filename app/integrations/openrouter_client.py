@@ -1,3 +1,20 @@
+"""Cliente LLM compatible OpenAI apuntando a OpenRouter.
+
+Propósito:
+- Definir ``LLMClient`` (protocolo) y ``OpenRouterLLMClient`` que ejecuta
+  ``chat/completions`` contra ``OPENROUTER_BASE_URL`` con ``OPENROUTER_API_KEY``.
+- Soportar enrutamiento de proveedor (``provider.order``/``allow_fallbacks``) y
+  ``reasoning.effort`` vía ``extra_body`` cuando están configurados.
+
+Comportamiento e invariantes:
+- ``chat_completion`` nunca lanza por fallos del proveedor: devuelve un
+  ``LLMResponse`` con ``ok=False`` y ``error`` para que el service aplique su
+  fallback controlado y registre ``LLM_FAILED`` en auditoría.
+- Se mide ``elapsed_ms`` con ``perf_counter`` (tiempo de la llamada real, útil
+  para métricas/SLO).
+- El modelo puede venir sobrescrito por institución en ``config_parametros``;
+  el cliente recibe el modelo ya resuelto en su constructor.
+"""
 from __future__ import annotations
 
 import logging
@@ -10,6 +27,12 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class LLMResponse:
+    """Resultado normalizado de una generación LLM.
+
+    ``ok=False`` indica fallo del proveedor (``text=""``, tokens 0, ``error``
+    con el mensaje). ``elapsed_ms`` siempre se completa cuando hay respuesta.
+    """
+
     text: str
     model: str
     prompt_tokens: int
@@ -20,6 +43,8 @@ class LLMResponse:
 
 
 class LLMClient(Protocol):
+    """Protocolo de cliente LLM de chat completion."""
+
     def chat_completion(
         self,
         messages: List[dict],
@@ -29,7 +54,16 @@ class LLMClient(Protocol):
 
 
 def build_provider_preferences(order: str, allow_fallbacks: bool = True) -> Optional[dict]:
-    """Convierte LLM_PROVIDER_ORDER (coma-separado) al formato de OpenRouter."""
+    """Convierte LLM_PROVIDER_ORDER (coma-separado) al formato de OpenRouter.
+
+    Args:
+        order: Lista de proveedores separados por coma (p. ej. "Groq,DeepInfra").
+        allow_fallbacks: Si OpenRouter puede caer a otros proveedores.
+
+    Returns:
+        ``{"order": [...], "allow_fallbacks": bool}`` o ``None`` si no hay
+        proveedores (enrutamiento automático por OpenRouter).
+    """
     providers = [item.strip() for item in (order or "").split(",") if item.strip()]
     if not providers:
         return None
@@ -37,6 +71,8 @@ def build_provider_preferences(order: str, allow_fallbacks: bool = True) -> Opti
 
 
 class OpenRouterLLMClient:
+    """Cliente de chat completions contra la API compatible OpenAI de OpenRouter."""
+
     def __init__(
         self,
         api_key: str,
@@ -57,10 +93,11 @@ class OpenRouterLLMClient:
         self._client: Optional[Any] = None
 
     def _get_client(self) -> Any:
-        if self._client is None:
-            import openai
+        """Retorna el cliente ``openai.OpenAI`` compartido (keep-alive por proceso)."""
+        from app.integrations.openai_pool import get_shared_openai_client
 
-            self._client = openai.OpenAI(
+        if self._client is None:
+            self._client = get_shared_openai_client(
                 api_key=self.api_key,
                 base_url=self.base_url,
                 timeout=self.timeout,
@@ -74,6 +111,19 @@ class OpenRouterLLMClient:
         temperature: float,
         max_tokens: int,
     ) -> LLMResponse:
+        """Solicita una completion de chat a OpenRouter.
+
+        Args:
+            messages: Mensajes en formato OpenAI (system/user/assistant).
+            temperature: Temperatura de muestreo.
+            max_tokens: Límite de tokens de salida.
+
+        Returns:
+            ``LLMResponse``. Ante cualquier excepción del SDK/proveedor devuelve
+            ``ok=False`` con ``error`` (no propaga la excepción).
+
+        Efectos secundarios: llamada HTTP externa (con costo) y log INFO en éxito.
+        """
         start = time.perf_counter()
         try:
             request: dict[str, Any] = {
@@ -82,6 +132,8 @@ class OpenRouterLLMClient:
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             }
+            # Preferencias específicas de OpenRouter viajan en extra_body para
+            # no romper la validación del SDK de OpenAI.
             extra_body: dict[str, Any] = {}
             if self.provider:
                 extra_body["provider"] = self.provider
@@ -97,6 +149,7 @@ class OpenRouterLLMClient:
                 completion_tokens=response.usage.completion_tokens if response.usage else 0,
             )
         except Exception as exc:
+            # Fallo controlado: el service decidirá degradación/fallback.
             return LLMResponse(
                 text="",
                 model=self.model,

@@ -82,6 +82,8 @@ def test_retrieve_maps_rows() -> None:
     assert chunk.chunk_text.startswith("ARTICULO")
     assert chunk.similarity == 0.85
     assert result.elapsed_ms >= 0
+    assert set(result.timings_ms) >= {"embed_query", "resolve_params", "match_chunks", "post_process"}
+    assert all(value >= 0 for value in result.timings_ms.values())
 
 
 def test_retrieve_sorts_by_similarity_desc() -> None:

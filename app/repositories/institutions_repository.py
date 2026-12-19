@@ -1,3 +1,18 @@
+"""Repositorio de instituciones y membresías (tablas `instituciones`,
+`institucion_miembros`, `platform_admins`).
+
+Resuelve instituciones, su referencia de cliente Stripe, membresías activas
+(un usuario pertenece como máximo a una institución activa) y la bandera de
+platform admin. Las desactivaciones son lógicas (`activo=false` /
+`is_active=false`), nunca borrado físico.
+
+Reglas que no deben romperse:
+- Un usuario no puede tener membresías activas en dos instituciones distintas
+  (se valida en `add_member`, incluida la carrera por unicidad).
+- `get_active_membership` asume membresía única; si hay duplicados históricos
+  elige la más reciente (por `fecha_ingreso` desc) y deja warning.
+- `is_platform_admin` solo considera filas con `is_active=true`.
+"""
 from __future__ import annotations
 
 from typing import Any, Optional
@@ -6,14 +21,19 @@ from app.core.supabase import get_supabase_client
 
 
 class InstitutionsRepository:
+    """Acceso a `instituciones`, `institucion_miembros` y `platform_admins`."""
+
     def __init__(self, client: Optional[Any] = None) -> None:
+        # Cliente inyectable en tests; fallback al cliente centralizado.
         self.client = client or get_supabase_client()
 
     def get_institucion(self, institucion_id: int) -> Optional[dict]:
+        """Obtiene una institución por id; retorna la fila o `None`."""
         resp = self.client.table("instituciones").select("*").eq("id", institucion_id).limit(1).execute()
         return resp.data[0] if resp.data else None
 
     def update_stripe_customer_id(self, institucion_id: int, stripe_customer_id: str) -> Optional[dict]:
+        """Asocia un `stripe_customer_id` a la institución; retorna la fila o `None`."""
         resp = (
             self.client.table("instituciones")
             .update({"stripe_customer_id": stripe_customer_id})
@@ -33,6 +53,10 @@ class InstitutionsRepository:
         email_contacto: Optional[str] = None,
         telefono_contacto: Optional[str] = None,
     ) -> dict:
+        """Crea una institución activa con los campos opcionales no nulos.
+
+        Retorna la fila insertada.
+        """
         payload: dict = {
             "nombre": nombre,
             "activo": True,
@@ -55,6 +79,11 @@ class InstitutionsRepository:
         return resp.data[0]
 
     def update_institucion(self, institucion_id: int, **campos) -> Optional[dict]:
+        """Actualiza columnas no nulas de una institución.
+
+        Si no hay cambios retorna la institución actual sin escribir. Devuelve
+        la fila actualizada o `None`.
+        """
         payload = {k: v for k, v in campos.items() if v is not None}
         if not payload:
             return self.get_institucion(institucion_id)
@@ -67,6 +96,7 @@ class InstitutionsRepository:
         return resp.data[0] if resp.data else None
 
     def deactivate_institucion(self, institucion_id: int) -> Optional[dict]:
+        """Soft-deactivate de institución (`activo=false`); no borra físicamente."""
         resp = (
             self.client.table("instituciones")
             .update({"activo": False})
@@ -76,15 +106,24 @@ class InstitutionsRepository:
         return resp.data[0] if resp.data else None
 
     def get_by_customer_id(self, stripe_customer_id: str) -> Optional[dict]:
+        """Busca una institución por su `stripe_customer_id` (webhooks Stripe)."""
         resp = self.client.table("instituciones").select("*").eq("stripe_customer_id", stripe_customer_id).limit(1).execute()
         return resp.data[0] if resp.data else None
 
     def list_instituciones(self, activo: bool = True) -> list[dict]:
+        """Lista instituciones filtrando por `activo` (por defecto activas), ordenadas por nombre."""
         q = self.client.table("instituciones").select("*").eq("activo", activo).order("nombre")
         resp = q.execute()
         return list(resp.data or [])
 
     def get_active_membership(self, external_auth_id: str) -> Optional[dict]:
+        """Devuelve la membresía activa del usuario en una institución.
+
+        Considera activas las filas con `activo=true` y `fecha_salida` NULL,
+        ordenadas por `fecha_ingreso` desc. Si hubiera duplicados históricos,
+        elige la más reciente y registra un warning. Retorna un dict con
+        `institucion_id`, `tipo_miembro` y `nombre_institucion`, o `None`.
+        """
         # una sola membresía activa por usuario (membresía única)
         # Intentar determinista: si hay >1 (por datos históricos), usar la más reciente y loggear
         resp = (
@@ -105,6 +144,7 @@ class InstitutionsRepository:
             )
         if rows:
             row = rows[0]
+            # Normaliza el nombre de la institución venga embebido como alias o como objeto.
             return {
                 "institucion_id": row.get("institucion_id"),
                 "tipo_miembro": row.get("tipo_miembro"),
@@ -113,6 +153,7 @@ class InstitutionsRepository:
         return None
 
     def is_platform_admin(self, external_auth_id: str) -> bool:
+        """Indica si el usuario es platform admin activo (`is_active=true`)."""
         resp = (
             self.client.table("platform_admins")
             .select("*")
@@ -124,6 +165,7 @@ class InstitutionsRepository:
         return bool(resp.data and resp.data[0])
 
     def list_members(self, institucion_id: int) -> list[dict]:
+        """Lista las membresías activas de la institución con datos básicos del usuario."""
         resp = (
             self.client.table("institucion_miembros")
             .select("*, app_users(email, full_name)")
@@ -134,6 +176,13 @@ class InstitutionsRepository:
         return list(resp.data or [])
 
     def add_member(self, institucion_id: int, external_auth_id: str, tipo_miembro: str) -> dict:
+        """Agrega una membresía activa o devuelve la existente en la misma institución.
+
+        Lanza `ValueError` si el usuario ya tiene membresía activa en otra
+        institución (regla de membresía única). Si el insert choca con una
+        restricción de unicidad (carrera concurrente), reintenta lectura y
+        devuelve la fila propia o lanza `ValueError` si pertenece a otra.
+        """
         # Regla: un usuario no debe pertenecer a varias instituciones simultáneamente
         existing = self.client.table("institucion_miembros").select("*").eq("external_auth_id", external_auth_id).eq("activo", True).execute()
         for row in (existing.data or []):
@@ -167,6 +216,10 @@ class InstitutionsRepository:
             raise
 
     def deactivate_member(self, membre_id: int) -> dict:
+        """Soft-delete de membresía (`activo=false`, `fecha_salida='now()'`).
+
+        Retorna la fila actualizada o `{}` si no existía.
+        """
         resp = (
             self.client.table("institucion_miembros")
             .update({"activo": False, "fecha_salida": "now()"})

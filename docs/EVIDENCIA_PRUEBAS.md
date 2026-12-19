@@ -1,5 +1,8 @@
 # Evidencia de pruebas — backend-agent-system
 
+> Pendientes activos: [`../../PENDIENTES.md`](../../PENDIENTES.md). Este documento
+> conserva resultados y limitaciones; no es una lista de tareas paralela.
+
 Documento de evidencia para la tesis (§4.5 / §5.1.3). Distingue resultados
 históricos, verificaciones locales actuales y evaluaciones que todavía no se han
 realizado.
@@ -202,11 +205,11 @@ posterior sí pudo completarse.
 
 ## Pendientes (manuales / no automatizados)
 
-- `admin-dashboard/QA_CHECKLIST.md`: validación manual contra backend real (requiere app corriendo). Pendiente de marcar.
-- A/B juez ON/OFF real: ejecutado con 25 preguntas por condición. La comparación de **calidad** con revisión humana sigue pendiente.
-- Carga k6 en staging/producción y métricas de despliegue/uptime: pendientes; ver `docs/PLAN_VALIDACION_TECNICA.md` y `eval/README.md`.
-- WER nuevo: completado sobre 6 audios TTS; falta ampliar con voz humana y condiciones normales.
-- Revisión humana de calidad y encuesta formal de validación: no realizadas/documentadas en esta evidencia.
+- `../../PRUEBAS_PENDIENTES.md` (raíz del proyecto): plan vigente de validación manual, integración e infraestructura. Pendiente de marcar.
+- Revisión humana **externa** de calidad: pendiente. La revisión manual del investigador existe en `Elementos/Pruebas Evidencia/evaluacion_tesis/rag/evaluacion_manual_investigador.xlsx`.
+- Carga k6 en staging/producción, uptime mensual, backups/restauración y RLS: pendientes; se siguen en `../../PRUEBAS_PENDIENTES.md` y `docs/PLAN_VALIDACION_TECNICA.md`.
+- Voz: 8 grabaciones humanas del investigador (WER 0,00 %) y 20 audios TTS (1,08 %); ampliar con más hablantes.
+- Usabilidad: 30 respuestas (20 estudiantes y 10 funcionarios), media 3,77/5 y 65,6 % favorable.
 - Integraciones reales marcadas `integration` (ej. checkout Stripe en vivo) quedan excluidas de la corrida por defecto.
 
 ---

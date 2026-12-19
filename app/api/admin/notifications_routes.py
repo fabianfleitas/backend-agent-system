@@ -1,3 +1,11 @@
+"""Rutas administrativas de SMTP y notificaciones (prefijo `/api/admin`).
+
+Configuración SMTP institucional, bandeja de notificaciones persistidas y envío
+de correo de prueba. Todas las rutas usan guard `get_admin_auth`
+(ADMIN|SECRETARIA); la modificación SMTP puede devolver 403 si el servicio
+rechaza el permiso. Las acciones sensibles se auditan con `record_action`.
+"""
+
 from __future__ import annotations
 
 from typing import Optional
@@ -7,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.core.security import AuthContext, get_admin_auth
 from app.schemas.admin import NotificationOut, SendTestIn, SmtpConfigIn, SmtpConfigOut
 from app.schemas.common import PaginatedResponse, PaginationMeta
+from app.services.audit_service import record_action
 from app.services.notification_service import NotificationService
 
 router = APIRouter()
@@ -16,7 +25,23 @@ def _get_service() -> NotificationService:
     return NotificationService()
 
 
+def _smtp_snapshot(payload: SmtpConfigIn) -> dict:
+    """Datos no sensibles de la configuración SMTP (nunca la contraseña)."""
+    return {
+        "servidor": payload.servidor,
+        "puerto": payload.puerto,
+        "cifrado": payload.cifrado,
+        "usuario": payload.usuario,
+        "correo_remitente": payload.correo_remitente,
+        "nombre_remitente": payload.nombre_remitente,
+        "timeout_segundos": payload.timeout_segundos,
+        "activo": payload.activo,
+        "password_actualizado": bool(payload.password),
+    }
+
+
 def _smtp_out(c: dict) -> SmtpConfigOut:
+    """Mapea la fila de configuración SMTP al esquema de salida (nunca expone password)."""
     return SmtpConfigOut(
         institucion_id=c.get("institucion_id"),
         servidor=c.get("servidor") or "",
@@ -31,6 +56,7 @@ def _smtp_out(c: dict) -> SmtpConfigOut:
 
 
 def _notification_out(n: dict) -> NotificationOut:
+    """Convierte una fila de `notificaciones` al modelo `NotificationOut`."""
     return NotificationOut(
         id=n["id"],
         institucion_id=n.get("institucion_id"),
@@ -49,6 +75,10 @@ def _notification_out(n: dict) -> NotificationOut:
 
 @router.get("/smtp", response_model=SmtpConfigOut)
 def get_smtp(auth: AuthContext = Depends(get_admin_auth)) -> SmtpConfigOut:
+    """Obtiene la configuración SMTP de la institución del admin.
+
+    Guard: staff ADMIN|SECRETARIA. 404 si la institución no tiene SMTP configurado.
+    """
     config = _get_service().get_smtp_config(auth)
     if not config:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="SMTP no configurado")
@@ -60,10 +90,24 @@ def update_smtp(
     payload: SmtpConfigIn,
     auth: AuthContext = Depends(get_admin_auth),
 ) -> SmtpConfigOut:
+    """Crea/actualiza la configuración SMTP institucional.
+
+    Guard: staff ADMIN|SECRETARIA; 403 si el servicio exige un rol superior.
+    Efecto secundario: auditoría `SMTP_UPDATE` (sin guardar la contraseña en el
+    snapshot de auditoría).
+    """
     try:
         config = _get_service().update_smtp_config(auth, payload)
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    record_action(
+        "SMTP_UPDATE",
+        auth,
+        entidad="smtp_config",
+        entidad_id=auth.institucion_id,
+        despues=_smtp_snapshot(payload),
+        detalle=f"servidor={payload.servidor} remitente={payload.correo_remitente}",
+    )
     return _smtp_out(config)
 
 
@@ -73,6 +117,11 @@ def list_notifications(
     offset: int = Query(default=0, ge=0),
     auth: AuthContext = Depends(get_admin_auth),
 ) -> PaginatedResponse[NotificationOut]:
+    """Lista las notificaciones persistidas de la institución del admin.
+
+    Guard: staff ADMIN|SECRETARIA. Query: `limit` (1-100, default 20), `offset`.
+    Incluye notificaciones de escalamiento (tipo SYSTEM, canal IN_APP).
+    """
     rows = _get_service().list_notifications(auth)
     total = len(rows)
     page = rows[offset : offset + limit]
@@ -87,5 +136,19 @@ def send_test(
     payload: SendTestIn,
     auth: AuthContext = Depends(get_admin_auth),
 ) -> NotificationOut:
+    """Envía un correo de prueba con la configuración SMTP de la institución.
+
+    Guard: staff ADMIN|SECRETARIA. Body: `email`, `asunto`, `mensaje`.
+    Efecto secundario: envío SMTP real y auditoría `NOTIFICATION_SEND_TEST`;
+    persiste la notificación resultante.
+    """
     notification = _get_service().send_test(auth, payload.email, payload.asunto, payload.mensaje)
+    record_action(
+        "NOTIFICATION_SEND_TEST",
+        auth,
+        entidad="notification",
+        entidad_id=notification.get("id") if isinstance(notification, dict) else None,
+        despues={"destinatario": payload.email, "asunto": payload.asunto},
+        detalle=f"send-test destinatario={payload.email}",
+    )
     return _notification_out(notification)

@@ -151,6 +151,16 @@ Respuesta:
 }
 ```
 
+### Detalle de conversaciones en lote (historial)
+
+```http
+POST /api/conversations/details
+Body: { "conversation_ids": [1, 2, 3] }
+Respuesta: Lista de ConversationDetailOut (`id`, `title`, `messages[]` con `sources`, `rating`, `feedback_comment`)
+```
+
+Resuelve en ~5 queries totales conversaciones + mensajes + fuentes + feedback (reemplaza el N+1 de pedir `GET /api/conversations/{id}` por cada item). Solo devuelve conversaciones propias de la institución; las ajenas/inexistentes se omiten y el orden sigue al de `conversation_ids`. El endpoint individual `GET /api/conversations/{id}` se mantiene.
+
 ### Listar conversaciones institucionales (admin)
 
 ```http
@@ -184,6 +194,29 @@ Respuesta:
 
 Nota: `GET /api/conversations` lista solo las del usuario autenticado; el agregado
 institucional usa `GET /api/admin/conversations` (CU-22).
+
+### Obtener detalle institucional (admin)
+
+```http
+GET /api/admin/conversations/{conversation_id}
+```
+
+Devuelve el detalle de una conversación de la institución del admin autenticado
+(`ADMIN`/`SECRETARIA`). Responde `404` si la conversación no existe o pertenece a
+otra institución. Incluye `external_auth_id` para que el frontend distinga las
+conversaciones propias; el ocultamiento (`DELETE /api/conversations/{id}`) sigue
+siendo exclusivo del dueño.
+
+Respuesta:
+
+```json
+{
+  "id": 2,
+  "title": "Consultas de admisiones",
+  "external_auth_id": "user-abc123",
+  "messages": []
+}
+```
 
 ### Obtener detalle
 
@@ -452,18 +485,9 @@ Respuesta:
     }
   ],
   "transcription": "¿Cuáles son los requisitos para matricularme?",
-  "audio_interaction": {
-    "id": 1,
-    "mensaje_id": 2,
-    "ruta_audio_original": "audio/archivo.wav",
-    "ruta_audio_respuesta": "audio/respuesta.wav",
-    "transcripcion": "¿Cuáles son los requisitos para matricularme?",
-    "transcription_model": "openai/whisper-1",
-    "duracion_segundos": 2.5,
-    "formato_audio": "audio/wav",
-    "tamano_bytes": 12345,
-    "fecha_creacion": "2026-06-12T18:30:00.000000Z"
-  },
+  "audio_base64": "SUQzBAAAAA... (bytes TTS en base64; null si TTS falló/deshabilitado)",
+  "audio_content_type": "audio/mpeg",
+  "audio_interaction": null,
   "audit_id": "6b0f9f86-8f2c-4c49-9d3d-3a9f5bb0a2d1",
   "user_message": {
     "id": 2,
@@ -496,10 +520,16 @@ Respuesta:
 }
 ```
 
-Cuando `STT_ENABLED=true` (y el proveedor configurado responde), `transcription` y
-`audio_interaction.transcripcion` contienen el texto real transcrito del audio,
-`audio_interaction.transcription_model` registra el modelo STT usado y la transcripcion se
-alimenta al mismo pipeline RAG + OpenRouter del chat de texto:
+Cuando `STT_ENABLED=true` (y el proveedor configurado responde), `transcription` contiene el texto real
+transcrito del audio y se alimenta al mismo pipeline RAG + OpenRouter del chat de texto.
+El audio TTS viaja en `audio_base64` + `audio_content_type` para que el frontend lo reproduzca
+directamente (Blob) sin un segundo request; `audio_interaction` es `null` porque la persistencia de
+audio (Storage + fila `audio_interactions`) se ejecuta en background después de la respuesta
+(`voice_audio_persistence_timing` en logs). Una vez persistida, `GET /api/chat/audio/{id}` sigue
+disponible (p. ej. tras recargar el historial).
+Para voz, el pipeline acota la respuesta (`LLM_VOICE_MAX_TOKENS`, default 160) y agrega una
+instrucción de brevedad para acelerar la síntesis; con `TTS_REQUEST_TIMEOUT=3` (default) si TTS
+tarda más se degrada a texto con `TTS_FAILED`.
 - **`LLM_ENABLED=true` y contexto recuperado**: `response` es la respuesta real generada por
   OpenRouter y `sources` contiene los fragmentos RAG recuperados (se persisten en
   `message_documents`).
@@ -528,6 +558,21 @@ defecto `hexgrad/kokoro-82m` con voz `ef_dora` - español femenino, formato mp3)
 Si la sintesis falla, la respuesta degrada con graceful: se devuelve el `response` de texto, el
 audio de respuesta queda vacio, se registra `WARNING` y se anota `TTS_FAILED` en
 `audit_logs.observaciones`.
+
+### Diagnóstico de latencia de voz
+
+La respuesta de `POST /api/chat/voice` incluye el header `Server-Timing` (expuesto por CORS)
+con el desglose en milisegundos: `audio_read`, `stt`, `chat`, `tts`, `store` y `total`.
+En el navegador se ve en DevTools > Network > respuesta > Timing de la request; el tiempo de
+descarga posterior de `GET /api/chat/audio/{id}` no está incluido y debe medirse aparte.
+
+En logs del backend cada consulta deja `voice_endpoint_timing` (stages + metadata de STT/TTS)
+y `chat_timing` (sub-etapas: `retrieval_embed`, `retrieval_rpc`, `generation_llm`,
+`generation_overhead`, `judge`, `persist_assistant`, `audit_insert`, etc.).
+Con `SLOW_STAGE_WARN_MS` (default `2000`, `<=0` desactiva) se emite
+`slow_stage operation=... stage=... elapsed_ms=...` en `WARNING` cuando una etapa supera el umbral.
+`chat_endpoint_timing` (con `total_ms` y `service_timings_ms` por etapa; `persist_turn_rpc` cuando aplica el RPC `create_assistant_turn`). El endpoint `/api/chat/query` y `/api/chat/regenerate` devuelve header `Server-Timing` (`auth`, `chat`, `total`) visible en DevTools.
+Resumen de percentiles desde un log: `python scripts/voice_latency_report.py backend.log`.
 
 ## Reproducción de audio (Descarga autenticada)
 
@@ -690,22 +735,26 @@ Request (`SolicitudAccesoIn`):
   "perfil_solicitado": "ADMINISTRACION",
   "mensaje": "Necesitamos habilitar el panel para secretaría.",
   "consentimiento": true,
-  "empresa": ""
+  "empresa": "",
+  "captcha_token": "token-de-turnstile"
 }
 ```
 
 Campos:
 
 - Obligatorios: `institucion_nombre` (2–160), `persona_contacto` (2–120), `email` (formato válido), `consentimiento` (debe ser `true`).
-- Opcionales: `telefono` (≤40), `cantidad_usuarios_estimada` (1–1.000.000), `perfil_solicitado` (`ADMINISTRACION` | `SECRETARIA` | `ESTUDIANTE` | `A_CONFIRMAR`), `mensaje` (≤2000).
+- Opcionales: `telefono` (≤40), `cantidad_usuarios_estimada` (1–1.000.000), `perfil_solicitado` (`ADMINISTRACION` | `SECRETARIA` | `ESTUDIANTE` | `A_CONFIRMAR`), `mensaje` (≤2000), `captcha_token` (≤4096, token de Cloudflare Turnstile).
 - `empresa` es un **campo trampa** (honeypot): debe enviarse siempre vacío. Si llega con contenido, el backend responde `201` igual pero **no persiste nada**, para no dar pistas al bot.
+- `captcha_token` solo es obligatorio cuando el backend tiene `CAPTCHA_ENABLED=true`; en ese caso se valida antes de persistir la solicitud.
 
 Respuesta `201` (`SolicitudAccesoOut`): `{ "id": 3, "estado": "PENDIENTE", "created_at": "..." }`. No devuelve datos personales.
 
 Errores:
 
+- `400`: captcha inválido o ausente (`CAPTCHA_ENABLED=true`).
 - `422`: validación (falta consentimiento, correo inválido, campos fuera de rango, perfil desconocido).
 - `429`: rate limit (5 solicitudes por minuto por IP). Respeta `Retry-After`.
+- `503`: captcha habilitado sin `CAPTCHA_SECRET_KEY` o proveedor no disponible.
 
 Notas de integración:
 
@@ -1628,3 +1677,31 @@ type PlatformAdminOut = {
   created_at: string | null;
 };
 ```
+
+## Auditoria de acciones de gestion (migracion 017)
+
+`GET /api/admin/audit`, `GET /api/admin/audit/export`, `GET /api/platform/audit` y
+`GET /api/platform/audit/export` aceptan los filtros opcionales `accion`, `entidad`,
+`entidad_id`, `solo_gestion` (`true` = solo acciones de gestion; `false` = solo IA),
+`desde`, `hasta` y `modelo` (fechas `YYYY-MM-DD`).
+
+Cada item de `AuditLogOut` incluye ademas:
+
+```json
+{
+  "accion": "CONFIG_UPDATE",
+  "entidad": "config_parametro",
+  "entidad_id": "llm_model",
+  "external_auth_id": "uuid-supabase",
+  "actor_email": "admin@institucion.edu",
+  "actor_nombre": "Ana Admin",
+  "datos_antes": { "valor": "modelo-viejo" },
+  "datos_despues": { "valor": "modelo-nuevo" },
+  "ip": "203.0.113.5",
+  "user_agent": "Mozilla/5.0..."
+}
+```
+
+En registros de IA (`mensaje_id` no nulo) estos campos van en `null`. El CSV de export
+incluye `accion`, `entidad`, `entidad_id`, `external_auth_id`, `actor_email`,
+`datos_antes`, `datos_despues` e `ip`.

@@ -1,5 +1,15 @@
+"""Rutas de chat académico, voz y feedback (prefijo `/api/chat`).
+
+Todas requieren JWT (`get_auth_context`) y aíslan historial/audios por usuario e
+institución. `query` y `voice` ejecutan el pipeline RAG + LLM (+ juez, PII,
+handoff configurables); `voice` exige consentimiento explícito auditable antes
+de llamar a STT/TTS externos. Los audios se sirven solo a su dueño (403/404) y
+nunca como URLs públicas de storage.
+"""
+
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import time
@@ -7,6 +17,7 @@ import uuid
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     Form,
@@ -18,8 +29,10 @@ from fastapi import (
 )
 from fastapi.concurrency import run_in_threadpool
 
+from app.core.audit_context import get_audit_request_context
 from app.core.config import settings
 from app.core.security import AuthContext, get_auth_context
+from app.core.timing import warn_slow_stages
 from app.repositories.audit_repository import AuditRepository
 from app.schemas.chat import ChatQueryIn, ChatQueryOut, ChatRegenerateIn, ChatRegenerateOut, ChatVoiceOut
 from app.schemas.common import AudioInteractionOut, ChatFeedbackIn, ChatFeedbackOut, MessageOut, SourceOut
@@ -53,7 +66,36 @@ def _get_audit_repository() -> AuditRepository:
     return AuditRepository()
 
 
+def _persist_audio_interaction_bg(audio_service: AudioService, **kwargs) -> None:
+    """Persiste audio original + TTS y metadata después de responder al cliente.
+
+    Se ejecuta como BackgroundTask secuencial (sin paralelizar escrituras sobre
+    el cliente Supabase síncrono compartido). Los errores se loguean sin afectar
+    la respuesta ya enviada.
+    """
+    started = time.perf_counter()
+    timings: dict[str, float] = {}
+    try:
+        row = audio_service.create_audio_interaction(timings=timings, **kwargs)
+        logger.info(
+            "voice_audio_persistence_timing audio_interaction_id=%s conversation_id=%s "
+            "total_ms=%.1f stages_ms=%s",
+            (row or {}).get("id"),
+            kwargs.get("conversation_id"),
+            (time.perf_counter() - started) * 1000.0,
+            {key: round(value, 1) for key, value in timings.items()},
+        )
+    except Exception as exc:  # noqa: BLE001 - tarea posterior a la respuesta
+        logger.error(
+            "voice_audio_persistence_failed conversation_id=%s error_type=%s error=%s",
+            kwargs.get("conversation_id"),
+            type(exc).__name__,
+            exc,
+        )
+
+
 def _audio_out(a) -> AudioInteractionOut:
+    """Normaliza la metadata de audio (dict o dataclass) a `AudioInteractionOut`."""
     if isinstance(a, dict):
         return AudioInteractionOut(
             id=a["id"],
@@ -82,6 +124,7 @@ def _audio_out(a) -> AudioInteractionOut:
 
 
 def _message_out(message: dict) -> MessageOut:
+    """Serializa un mensaje del pipeline de chat (sin fuentes embebidas)."""
     return MessageOut(
         id=message["id"],
         conversacion_id=message["conversacion_id"],
@@ -98,27 +141,64 @@ def _message_out(message: dict) -> MessageOut:
     )
 
 
+def _set_chat_server_timing(response: Response, chat_ms: float) -> None:
+    """Agrega `Server-Timing` con auth/handler/total para diagnóstico en DevTools.
+
+    `auth` = tiempo desde que entró al middleware hasta que arrancó el handler
+    (dependencias FastAPI incluidas). Si no hay contexto de middleware, solo
+    reporta `chat` y `total` iguales al handler.
+    """
+    ctx = get_audit_request_context()
+    if ctx is not None and ctx.started_at is not None:
+        total_ms = (time.perf_counter() - ctx.started_at) * 1000.0
+        auth_ms = max(0.0, total_ms - chat_ms)
+        parts = [
+            f"auth;dur={round(auth_ms, 1)}",
+            f"chat;dur={round(chat_ms, 1)}",
+            f"total;dur={round(total_ms, 1)}",
+        ]
+    else:
+        parts = [
+            f"chat;dur={round(chat_ms, 1)}",
+            f"total;dur={round(chat_ms, 1)}",
+        ]
+    response.headers["Server-Timing"] = ", ".join(parts)
+
+
 @router.post("/query", response_model=ChatQueryOut)
 def chat_query(
     payload: ChatQueryIn,
+    background_tasks: BackgroundTasks,
+    response: Response,
     auth: AuthContext = Depends(get_auth_context),
 ) -> ChatQueryOut:
+    """Responde una consulta académica por texto con RAG y LLM.
+
+    Guard: usuario autenticado. Body: `conversation_id`, `message`.
+    Respuesta: texto, fuentes, `audit_id`, ids y mensajes usuario/asistente.
+    404 si la conversación no existe o no pertenece al usuario/institución.
+    Efectos secundarios: persiste mensajes, `message_documents`, auditoría
+    (y posible escalamiento por handoff/guard). Loguea timings por etapa.
+    """
     request_started = time.perf_counter()
     result = _get_chat_service().answer_text_query(
         auth=auth,
         conversation_id=payload.conversation_id,
         message=payload.message,
+        background_tasks=background_tasks,
     )
     if not result:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
 
+    handler_total_ms = (time.perf_counter() - request_started) * 1000.0
     logger.info(
         "chat_endpoint_timing conversation_id=%s audit_id=%s status=200 total_ms=%.1f service_timings_ms=%s",
         result.conversation_id,
         result.audit_log.get("id"),
-        (time.perf_counter() - request_started) * 1000.0,
+        handler_total_ms,
         {key: round(value, 1) for key, value in result.timings_ms.items()},
     )
+    _set_chat_server_timing(response, handler_total_ms)
 
     return ChatQueryOut(
         response=result.response,
@@ -133,15 +213,24 @@ def chat_query(
 @router.post("/regenerate", response_model=ChatRegenerateOut)
 def chat_regenerate(
     payload: ChatRegenerateIn,
+    response: Response,
     auth: AuthContext = Depends(get_auth_context),
     chat_service: ChatService = Depends(_get_chat_service),
 ) -> ChatRegenerateOut:
+    """Regenera in-place la última respuesta del asistente.
+
+    Guard: usuario autenticado. Body: `conversation_id`. Re-ejecuta RAG+LLM+juez,
+    crea nuevo `audit_log` y actualiza `message_documents` sin agregar turno nuevo.
+    404 si la conversación no existe, es ajena o no hay turno previo.
+    """
+    request_started = time.perf_counter()
     result = chat_service.regenerate(
         auth=auth,
         conversation_id=payload.conversation_id,
     )
     if not result:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found or no previous turn")
+    _set_chat_server_timing(response, (time.perf_counter() - request_started) * 1000.0)
 
     return ChatRegenerateOut(
         response=result["response"],
@@ -154,6 +243,8 @@ def chat_regenerate(
 
 @router.post("/voice", response_model=ChatVoiceOut)
 async def chat_voice(
+    response: Response,
+    background_tasks: BackgroundTasks,
     audio: UploadFile = File(...),
     consent_external_processing: bool = Form(default=False),
     conversation_id: int = Query(...),
@@ -164,6 +255,16 @@ async def chat_voice(
     synthesis_service: SynthesisService = Depends(_get_synthesis_service),
     audit_repository: AuditRepository = Depends(_get_audit_repository),
 ) -> ChatVoiceOut:
+    """Procesa una consulta por audio: STT, pipeline RAG+LLM y TTS.
+
+    Guard: usuario autenticado. Multipart: `audio` (file), `consent_external_processing`
+    (debe ser true), query `conversation_id`.
+    Errores: 400 sin consentimiento; 503 si no se puede auditar el consentimiento o
+    falla STT; 404 si la conversación no es del usuario.
+    Efectos secundarios: auditoría `VOICE_EXTERNAL_PROCESSING_CONSENT` (fail-closed
+    antes de cualquier proveedor externo), persiste audio original/respuesta en
+    storage y metadata, nota `TTS_FAILED` si falla síntesis (degradación graceful).
+    """
     if not consent_external_processing:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -215,6 +316,7 @@ async def chat_voice(
     transcription: str
     transcription_model = None
     duration = None
+    stt_provider_ms = 0.0
     stage_started = time.perf_counter()
     if settings.stt_enabled:
         stt = await run_in_threadpool(
@@ -231,9 +333,11 @@ async def chat_voice(
         transcription = stt.text
         transcription_model = stt.model
         duration = stt.duration
+        stt_provider_ms = float(getattr(stt, "elapsed_ms", 0.0) or 0.0)
     else:
         transcription = "MOCK: transcripción simulada del audio"
     stage_timings_ms["stt"] = (time.perf_counter() - stage_started) * 1000.0
+    stage_timings_ms["stt_provider"] = stt_provider_ms
 
     stage_started = time.perf_counter()
     result = await run_in_threadpool(
@@ -241,6 +345,7 @@ async def chat_voice(
         auth=auth,
         conversation_id=conversation_id,
         transcription=transcription,
+        background_tasks=background_tasks,
     )
     if not result:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
@@ -248,9 +353,15 @@ async def chat_voice(
 
     response_audio_bytes = b""
     response_content_type = "audio/wav"
+    tts_provider_ms = 0.0
+    tts_model = None
+    tts_chars = 0
     stage_started = time.perf_counter()
     if settings.tts_enabled:
         synth = await run_in_threadpool(synthesis_service.synthesize, result.response)
+        tts_model = synth.model
+        tts_chars = len(result.response or "")
+        tts_provider_ms = float(getattr(synth, "elapsed_ms", 0.0) or 0.0)
         if synth.ok:
             response_audio_bytes = synth.audio_bytes
             response_content_type = synth.content_type
@@ -267,9 +378,21 @@ async def chat_voice(
                 f"{current} | TTS_FAILED: {synth.error}",
             )
     stage_timings_ms["tts"] = (time.perf_counter() - stage_started) * 1000.0
+    stage_timings_ms["tts_provider"] = tts_provider_ms
 
-    stage_started = time.perf_counter()
-    audio_interaction = audio_service.create_audio_interaction(
+    audio_base64 = None
+    audio_content_type = None
+    if response_audio_bytes:
+        # Audio inline: el cliente reproduce sin un segundo GET a /chat/audio.
+        audio_base64 = base64.b64encode(response_audio_bytes).decode("ascii")
+        audio_content_type = response_content_type
+
+    # La persistencia (subidas a Storage + fila audio_interactions) es
+    # secuencial pero diferida tras la respuesta HTTP para no sumar ~0.9 s.
+    stage_timings_ms["audio_persistence"] = 0.0
+    background_tasks.add_task(
+        _persist_audio_interaction_bg,
+        audio_service,
         auth=auth,
         conversation_id=conversation_id,
         message_id=result.assistant_message["id"],
@@ -281,21 +404,59 @@ async def chat_voice(
         duracion_segundos=duration,
         response_audio_bytes=response_audio_bytes,
         response_content_type=response_content_type,
+        # El pipeline de chat ya resolvió/creó el usuario en esta misma request.
+        ensure_user=False,
     )
-    stage_timings_ms["audio_persistence"] = (time.perf_counter() - stage_started) * 1000.0
+    total_ms = (time.perf_counter() - request_started) * 1000.0
+    meta = {
+        "stt_model": transcription_model,
+        "stt_bytes": len(audio_bytes),
+        "stt_duration_s": duration,
+        "stt_text_len": len(transcription or ""),
+        "tts_model": tts_model,
+        "tts_chars": tts_chars,
+        "tts_bytes": len(response_audio_bytes),
+        "audio_inline_bytes": len(response_audio_bytes),
+        "persistence_scheduled": True,
+    }
     logger.info(
-        "voice_endpoint_timing conversation_id=%s audit_id=%s status=200 total_ms=%.1f stages_ms=%s",
+        "voice_endpoint_timing conversation_id=%s audit_id=%s status=200 total_ms=%.1f "
+        "stages_ms=%s meta=%s",
         result.conversation_id,
         result.audit_log.get("id"),
-        (time.perf_counter() - request_started) * 1000.0,
+        total_ms,
         {key: round(value, 1) for key, value in stage_timings_ms.items()},
+        meta,
     )
+    warn_slow_stages(
+        stage_timings_ms,
+        operation="voice_endpoint",
+        context={
+            "conversation_id": result.conversation_id,
+            "audit_id": result.audit_log.get("id"),
+        },
+    )
+    # Server-Timing permite ver el desglose por etapa en DevTools > Network sin
+    # revisar logs (CORS expone este header en main.py).
+    server_timing = ", ".join(
+        [
+            f"audio_read;dur={round(float(stage_timings_ms.get('audio_read', 0.0)), 1)}",
+            f"stt;dur={round(float(stage_timings_ms.get('stt', 0.0)), 1)}",
+            f"chat;dur={round(float(stage_timings_ms.get('chat_pipeline', 0.0)), 1)}",
+            f"tts;dur={round(float(stage_timings_ms.get('tts', 0.0)), 1)}",
+            f"store;dur={round(float(stage_timings_ms.get('audio_persistence', 0.0)), 1)}",
+            f"total;dur={round(total_ms, 1)}",
+        ]
+    )
+    response.headers["Server-Timing"] = server_timing
 
     return ChatVoiceOut(
         response=result.response,
         sources=[SourceOut(**s) for s in result.sources],
         transcription=transcription,
-        audio_interaction=_audio_out(audio_interaction),
+        audio_interaction=None,
+        audio_base64=audio_base64,
+        audio_content_type=audio_content_type,
         audit_id=uuid.UUID(result.audit_log["id"]),
         conversation_id=result.conversation_id,
         user_message=_message_out(result.user_message),
@@ -309,6 +470,11 @@ def get_audio_response(
     auth: AuthContext = Depends(get_auth_context),
     audio_service: AudioService = Depends(_get_audio_service),
 ) -> Response:
+    """Descarga inline el audio de respuesta TTS de una interacción de voz.
+
+    Guard: usuario autenticado y dueño del audio; 403 si pertenece a otro usuario,
+    404 si no existe o no tiene audio de respuesta. Cache privado de 1 hora.
+    """
     try:
         audio_data = audio_service.get_response_audio(
             audio_interaction_id=audio_interaction_id,
@@ -342,6 +508,11 @@ def chat_feedback(
     payload: ChatFeedbackIn,
     auth: AuthContext = Depends(get_auth_context),
 ) -> ChatFeedbackOut:
+    """Registra rating (1-5) y comentario opcional para un mensaje del usuario.
+
+    Guard: usuario autenticado; 404 si el mensaje no existe o no es accesible.
+    Asocia el feedback al `audit_id` de la respuesta evaluada.
+    """
     fb = _get_chat_service().create_feedback(
         auth=auth,
         message_id=payload.message_id,

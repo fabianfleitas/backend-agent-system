@@ -1,19 +1,29 @@
+"""Rutas de historial de conversaciones del estudiante (prefijo `/api/conversations`).
+
+Todas requieren JWT válido (`get_auth_context`, cualquier miembro institucional
+activo). Cada conversación queda aislada por `external_auth_id` e
+`institucion_id`: el acceso ajeno responde 404 (no se revela su existencia).
+Ocultar una conversación es soft-delete (no borra registros físicamente) y se
+audita.
+"""
+
 from __future__ import annotations
 
 from typing import List
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
+from app.api.conversations.serializers import message_out, summary_out
 from app.core.security import AuthContext, get_auth_context
 from app.schemas.common import (
+    ConversationBatchIn,
     ConversationDetailOut,
     ConversationSummaryOut,
     MessageOut,
     PaginatedResponse,
     PaginationMeta,
-    SourceOut,
 )
+from app.services.audit_service import record_action
 from app.services.conversations_service import ConversationsService
 
 router = APIRouter()
@@ -23,50 +33,15 @@ def _get_service() -> ConversationsService:
     return ConversationsService()
 
 
-def _summary_out(c: dict, message_count: int) -> ConversationSummaryOut:
-    return ConversationSummaryOut(
-        id=c["id"],
-        title=c["title"],
-        last_interaction=c["last_interaction"] or c["fecha_creacion"],
-        message_count=message_count,
-    )
-
-
-def _message_out(m: dict) -> MessageOut:
-    sources = [
-        SourceOut(
-            document_id=s["document_id"],
-            document=s.get("document") or ("#" + str(s["document_id"])),
-            page=s.get("page") or 1,
-            similarity_score=float(s.get("similarity_score") or 0.0),
-        )
-        for s in (m.get("_sources") or [])
-        if s.get("document_id") is not None
-    ]
-    return MessageOut(
-        id=m["id"],
-        conversacion_id=m["conversacion_id"],
-        rol_mensaje=m["rol_mensaje"],
-        contenido_texto=m["contenido_texto"],
-        proveedor_ia=m.get("proveedor_ia"),
-        modelo_ia=m.get("modelo_ia"),
-        temperatura=float(m["temperatura"]) if m.get("temperatura") is not None else None,
-        tokens_input=m.get("tokens_input"),
-        tokens_output=m.get("tokens_output"),
-        tiempo_respuesta_ms=m.get("tiempo_respuesta_ms"),
-        fecha_envio=m["fecha_envio"],
-        audit_id=UUID(m["audit_id"]) if m.get("audit_id") else None,
-        sources=sources,
-        rating=m.get("_rating"),
-        feedback_comment=m.get("_feedback_comment"),
-    )
-
-
 def _check_ownership(
     service: ConversationsService,
     conversation_id: int,
     auth: AuthContext,
 ) -> dict:
+    """Verifica pertenencia usuario+institución; si no, responde 404.
+
+    Se usa 404 (y no 403) para no filtrar la existencia de conversaciones ajenas.
+    """
     conv = service.get_owned_conversation(conversation_id, auth.external_auth_id, auth.institucion_id)
     if not conv:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
@@ -80,12 +55,26 @@ def list_conversations(
     offset: int = Query(default=0, ge=0),
     auth: AuthContext = Depends(get_auth_context),
 ) -> PaginatedResponse[ConversationSummaryOut]:
+    """Lista las conversaciones del usuario autenticado en su institución.
+
+    Guard: estudiante/usuario autenticado (`get_auth_context`).
+    Query: `include_hidden` (default false), `limit` (1-100), `offset`.
+    Devuelve resumen con conteo de mensajes y paginación.
+    """
     service = _get_service()
     conversations = service.list_conversations(auth.external_auth_id, include_hidden=include_hidden, institucion_id=auth.institucion_id)
     total = len(conversations)
     page = conversations[offset : offset + limit]
+    batch_counter = getattr(service, "count_messages_by_conversation_ids", None)
+    counts = batch_counter([c["id"] for c in page]) if batch_counter is not None else None
     return PaginatedResponse[ConversationSummaryOut](
-        items=[_summary_out(c, service.count_messages(c["id"])) for c in page],
+        items=[
+            summary_out(
+                c,
+                counts.get(c["id"], 0) if counts is not None else service.count_messages(c["id"]),
+            )
+            for c in page
+        ],
         pagination=PaginationMeta(total=total, limit=limit, offset=offset),
     )
 
@@ -94,8 +83,45 @@ def list_conversations(
 def create_conversation(
     auth: AuthContext = Depends(get_auth_context),
 ) -> ConversationDetailOut:
+    """Crea una conversación vacía para el usuario autenticado.
+
+    Guard: usuario autenticado. Devuelve 201 con el detalle sin mensajes.
+    Efecto secundario: auditoría `CONVERSATION_CREATE`.
+    """
     conv = _get_service().create_conversation(auth)
+    record_action(
+        "CONVERSATION_CREATE",
+        auth,
+        entidad="conversacion",
+        entidad_id=conv.get("id"),
+        despues={"titulo": conv.get("title")},
+    )
     return ConversationDetailOut(id=conv["id"], title=conv["title"], messages=[])
+
+
+@router.post("/details", response_model=List[ConversationDetailOut])
+def get_conversations_details_batch(
+    payload: ConversationBatchIn,
+    auth: AuthContext = Depends(get_auth_context),
+) -> List[ConversationDetailOut]:
+    """Devuelve el detalle de varias conversaciones propias en una sola carga.
+
+    Reemplaza el N+1 del historial (1 GET por conversación): resuelve
+    conversaciones + mensajes + fuentes + feedback en ~5 queries en total.
+    Las conversaciones ajenas o inexistentes se omiten (mismo criterio de
+    aislamiento que el endpoint individual); el orden de salida sigue al de
+    `conversation_ids`.
+    """
+    service = _get_service()
+    items = service.get_conversations_details(auth, payload.conversation_ids)
+    return [
+        ConversationDetailOut(
+            id=item["conversation"]["id"],
+            title=item["conversation"]["title"],
+            messages=[message_out(m) for m in item["messages"]],
+        )
+        for item in items
+    ]
 
 
 @router.get("/{conversation_id}", response_model=ConversationDetailOut)
@@ -103,13 +129,18 @@ def get_conversation(
     conversation_id: int,
     auth: AuthContext = Depends(get_auth_context),
 ) -> ConversationDetailOut:
+    """Devuelve el detalle de una conversación con sus mensajes serializados.
+
+    Guard: usuario autenticado y dueño de la conversación; 404 si no existe o es
+    de otro usuario/institución.
+    """
     service = _get_service()
     conv = _check_ownership(service, conversation_id, auth)
     messages = service.get_messages(conversation_id)
     return ConversationDetailOut(
         id=conv["id"],
         title=conv["title"],
-        messages=[_message_out(m) for m in messages],
+        messages=[message_out(m) for m in messages],
     )
 
 
@@ -118,11 +149,25 @@ def hide_conversation(
     conversation_id: int,
     auth: AuthContext = Depends(get_auth_context),
 ) -> ConversationSummaryOut:
+    """Oculta (soft) una conversación del usuario; no la elimina físicamente.
+
+    Guard: usuario autenticado y dueño; 404 si no existe o es ajena.
+    Efecto secundario: auditoría `CONVERSATION_HIDE` con estado antes/después.
+    """
     service = _get_service()
     conv = service.hide_conversation(auth.external_auth_id, conversation_id, auth.institucion_id)
     if not conv:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
-    return _summary_out(conv, service.count_messages(conv["id"]))
+    record_action(
+        "CONVERSATION_HIDE",
+        auth,
+        entidad="conversacion",
+        entidad_id=conversation_id,
+        antes={"hidden": False},
+        despues={"hidden": True},
+        detalle=f"conversacion_id={conversation_id}",
+    )
+    return summary_out(conv, service.count_messages(conv["id"]))
 
 
 @router.get("/{conversation_id}/messages", response_model=List[MessageOut])
@@ -130,7 +175,12 @@ def get_conversation_messages(
     conversation_id: int,
     auth: AuthContext = Depends(get_auth_context),
 ) -> List[MessageOut]:
+    """Lista los mensajes de una conversación con sus fuentes RAG y feedback.
+
+    Guard: usuario autenticado y dueño; 404 si la conversación no existe o es
+    ajena (aislamiento por usuario e institución).
+    """
     service = _get_service()
     _check_ownership(service, conversation_id, auth)
     messages = service.get_messages(conversation_id)
-    return [_message_out(m) for m in messages]
+    return [message_out(m) for m in messages]

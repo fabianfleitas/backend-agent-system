@@ -1,8 +1,14 @@
+"""Schemas compartidos por toda la API.
+
+Incluye enums, paginación y errores genéricos, representaciones de usuarios,
+conversaciones, mensajes, fuentes RAG, feedback, documentos/versiones y auditoría,
+reutilizados por los endpoints de chat, conversaciones, administración y plataforma.
+"""
 from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Generic, List, Optional, Sequence, TypeVar
+from typing import Any, Generic, List, Optional, Sequence, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -11,12 +17,19 @@ T = TypeVar("T")
 
 
 class UserRole(str, Enum):
+    """Roles legacy de usuario (`app_users.role` está deprecado como fuente de permisos).
+
+    Se conserva por compatibilidad con el contrato de `UserOut.role`.
+    """
+
     STUDENT = "STUDENT"
     STAFF = "STAFF"
     ADMIN = "ADMIN"
 
 
 class DocumentStatus(str, Enum):
+    """Estado del ciclo de indexación de una versión documental."""
+
     PENDING = "PENDING"
     PROCESSING = "PROCESSING"
     READY = "READY"
@@ -24,21 +37,29 @@ class DocumentStatus(str, Enum):
 
 
 class ApiError(BaseModel):
+    """Forma estándar de error de la API (`{"detail": ...}`)."""
+
     detail: str
 
 
 class PaginationMeta(BaseModel):
+    """Metadatos de paginación incluidos en las respuestas paginadas."""
+
     total: int
     limit: int
     offset: int
 
 
 class PaginatedResponse(BaseModel, Generic[T]):
+    """Envoltorio genérico para listados paginados."""
+
     items: Sequence[T]
     pagination: PaginationMeta
 
 
 class ConversationSummaryOut(BaseModel):
+    """Resumen de conversación del usuario (`GET /api/conversations/`)."""
+
     id: int
     title: str
     last_interaction: datetime
@@ -46,6 +67,8 @@ class ConversationSummaryOut(BaseModel):
 
 
 class AdminConversationOut(BaseModel):
+    """Resumen de conversación institucional para administradores (`GET /api/admin/conversations`)."""
+
     id: int
     title: str
     last_interaction: datetime
@@ -54,12 +77,34 @@ class AdminConversationOut(BaseModel):
 
 
 class ConversationDetailOut(BaseModel):
+    """Detalle de conversación del usuario con sus mensajes."""
+
     id: int
     title: str
     messages: List[MessageOut]
 
 
+class ConversationBatchIn(BaseModel):
+    """Solicitud de detalle en lote (`POST /api/conversations/details`)."""
+
+    conversation_ids: List[int] = Field(min_length=1, max_length=100)
+
+
+class AdminConversationDetailOut(BaseModel):
+    """Detalle institucional de conversación (`GET /api/admin/conversations/{id}`)."""
+
+    id: int
+    title: str
+    external_auth_id: str
+    messages: List[MessageOut]
+
+
 class MessageOut(BaseModel):
+    """Mensaje persistido de una conversación (usuario o asistente).
+
+    Incluye metadatos de generación IA, trazabilidad de auditoría, fuentes RAG y feedback.
+    """
+
     id: int
     conversacion_id: int
     rol_mensaje: str
@@ -73,11 +118,17 @@ class MessageOut(BaseModel):
     fecha_envio: datetime
     audit_id: Optional[UUID] = None
     sources: List[SourceOut] = []
+    # Feedback asociado al mensaje (rating y comentario), si el usuario lo calificó.
     rating: Optional[int] = None
     feedback_comment: Optional[str] = None
 
 
 class AudioInteractionOut(BaseModel):
+    """Metadatos de una interacción de voz (audio original/respuesta y transcripción).
+
+    Las rutas de audio son paths internos de storage, no URLs públicas descargables.
+    """
+
     id: int
     mensaje_id: int
     ruta_audio_original: str
@@ -91,20 +142,28 @@ class AudioInteractionOut(BaseModel):
 
 
 class SourceOut(BaseModel):
+    """Fuente documental RAG citada en una respuesta."""
+
     document_id: int
     document: str
     page: int
+    # Similitud de recuperación normalizada en el rango [0, 1].
     similarity_score: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
 class ChatFeedbackIn(BaseModel):
+    """Payload de feedback del usuario (`POST /api/chat/feedback`)."""
+
     message_id: int
+    # Calificación en escala de 1 a 5.
     rating: int = Field(ge=1, le=5)
     comment: Optional[str] = None
     audit_id: UUID
 
 
 class ChatFeedbackOut(BaseModel):
+    """Feedback persistido devuelto al usuario."""
+
     id: int
     message_id: int
     rating: int
@@ -114,6 +173,12 @@ class ChatFeedbackOut(BaseModel):
 
 
 class UserOut(BaseModel):
+    """Perfil del usuario autenticado (`GET /me`, `PUT /me`, listados de usuarios).
+
+    `role` se expone mapeado por compatibilidad con el frontend; los permisos reales
+    dependen de `tipo_miembro` e `is_platform_admin`.
+    """
+
     external_auth_id: str
     email: Optional[str] = None
     full_name: Optional[str] = None
@@ -127,10 +192,14 @@ class UserOut(BaseModel):
 
 
 class UserUpdateIn(BaseModel):
+    """Payload de actualización del perfil propio (`PUT /me`)."""
+
     full_name: Optional[str] = None
 
 
 class DocumentVersionOut(BaseModel):
+    """Versión de un documento con metadatos de almacenamiento e indexación."""
+
     id: int
     documento_id: int
     numero_version: int
@@ -145,6 +214,8 @@ class DocumentVersionOut(BaseModel):
 
 
 class DocumentOut(BaseModel):
+    """Documento institucional con su versión activa (si existe)."""
+
     id: int
     categoria_id: Optional[int] = None
     codigo_documento: Optional[str] = None
@@ -156,6 +227,12 @@ class DocumentOut(BaseModel):
 
 
 class AuditLogOut(BaseModel):
+    """Registro de auditoría (`GET /api/admin/audit`, `GET /api/platform/audit`).
+
+    Mezcla eventos de evaluación IA (scores/observaciones) y de gestión
+    (acción/entidad/datos antes-después/IP/UA).
+    """
+
     id: UUID
     mensaje_id: Optional[int] = None
     score_fidelidad: Optional[float] = None
@@ -163,3 +240,13 @@ class AuditLogOut(BaseModel):
     score_contexto: Optional[float] = None
     observaciones: Optional[str] = None
     fecha_evaluacion: datetime
+    accion: Optional[str] = None
+    entidad: Optional[str] = None
+    entidad_id: Optional[str] = None
+    external_auth_id: Optional[str] = None
+    actor_email: Optional[str] = None
+    actor_nombre: Optional[str] = None
+    datos_antes: Optional[Any] = None
+    datos_despues: Optional[Any] = None
+    ip: Optional[str] = None
+    user_agent: Optional[str] = None

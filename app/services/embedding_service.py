@@ -1,3 +1,19 @@
+"""Servicio de embeddings: genera vectores para chunks de documentos y consultas.
+
+Se apoya en `EmbeddingsClient` (por defecto `OpenAIEmbeddingsClient`, modelo y
+dimensión configurables por settings). Responsabilidades:
+- `embed_chunks`: filtra chunks vacíos o que exceden el límite de tokens,
+  los envía en lotes (`embedding_batch_size`) al proveedor y devuelve
+  `EmbeddedChunk`s con su vector y metadatos.
+- `embed_query`: embebe una consulta individual para el retrieval RAG.
+
+Invariantes:
+- Nunca propaga excepciones del proveedor: devuelve resultados con `ok=False`
+  y `error` para permitir degradación controlada en indexación/chat.
+- Un chunk que excede `embedding_max_tokens_per_chunk` se omite (con warning)
+  para no exceder el límite del modelo de embeddings.
+- Si no hay chunks elegibles no se llama al proveedor (retorno temprano ok).
+"""
 from __future__ import annotations
 
 import logging
@@ -17,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class EmbeddedChunk:
+    """Chunk ya vectorizado: conserva metadatos de origen y el vector generado."""
+
     chunk_index: int
     page_number: int
     text: str
@@ -28,6 +46,8 @@ class EmbeddedChunk:
 
 @dataclass
 class QueryEmbeddingResult:
+    """Resultado de embeber una consulta de búsqueda (vector o error controlado)."""
+
     embedding: Optional[List[float]] = None
     dimensions: int = 0
     model: str = ""
@@ -37,6 +57,8 @@ class QueryEmbeddingResult:
 
 @dataclass
 class EmbeddingResult:
+    """Resultado agregado de embeber un documento: vectores, tokens y estado."""
+
     embedded_chunks: List[EmbeddedChunk] = field(default_factory=list)
     total: int = 0
     total_tokens: int = 0
@@ -48,6 +70,8 @@ class EmbeddingResult:
 
 
 class EmbeddingService:
+    """Orquesta el cliente de embeddings con loteo y manejo de errores tolerante."""
+
     def __init__(
         self,
         client: Optional[EmbeddingsClient] = None,
@@ -55,6 +79,7 @@ class EmbeddingService:
         batch_size: Optional[int] = None,
         max_tokens_per_chunk: Optional[int] = None,
     ) -> None:
+        """Inicializa el servicio con cliente/modelo/lote desde settings si no se inyectan."""
         self.client = client or OpenAIEmbeddingsClient(
             api_key=settings.openai_api_key or "",
             dimensions=settings.embedding_dimensions,
@@ -67,6 +92,19 @@ class EmbeddingService:
         self.dimensions = settings.embedding_dimensions
 
     def embed_chunks(self, chunks: List[Chunk]) -> EmbeddingResult:
+        """Embebe una lista de chunks en lotes y devuelve el resultado agregado.
+
+        Flujo:
+        1. Separa chunks "elegibles" (texto no vacío y `token_count` dentro del
+           límite) de los que exceden el máximo (se descartan con warning).
+        2. Si no hay elegibles, retorna resultado vacío ok sin llamar al proveedor.
+        3. Recorre los elegibles en bloques de `self.batch_size` y llama una vez
+           por lote a `client.embed(textos, modelo)`; acumula tokens y arma
+           `EmbeddedChunk` emparejando por orden (`zip`).
+        4. Ante cualquier excepción devuelve `ok=False` con `error` y lista vacía.
+
+        Efectos secundarios: llamadas HTTP al proveedor de embeddings y logging.
+        """
         result = EmbeddingResult(model=self.model)
         eligible = [
             c
@@ -93,6 +131,8 @@ class EmbeddingService:
         try:
             embedded: List[EmbeddedChunk] = []
             total_tokens = 0
+            # Loteo secuencial: el orden de `vectors` coincide con el del batch,
+            # por eso se empareja con zip con seguridad.
             for offset in range(0, len(eligible), self.batch_size):
                 batch = eligible[offset : offset + self.batch_size]
                 vectors = self.client.embed([c.text for c in batch], self.model)
@@ -114,6 +154,7 @@ class EmbeddingService:
             result.total_tokens = total_tokens
             result.dimensions = self.dimensions
         except Exception as exc:
+            # Falla abierta a nivel servicio: el caller decide (p. ej. marcar FAILED).
             result.ok = False
             result.error = str(exc)
             result.embedded_chunks = []
@@ -140,6 +181,12 @@ class EmbeddingService:
         return result
 
     def embed_query(self, text: str) -> QueryEmbeddingResult:
+        """Embebe una consulta individual para el retrieval RAG.
+
+        Texto vacío devuelve `ok=False` con error `"empty query"` sin llamar al
+        proveedor. Los errores del cliente se capturan y se devuelven como
+        `ok=False` + `error`, manteniendo `embedding=None`. Llamada HTTP externa.
+        """
         result = QueryEmbeddingResult(model=self.model)
         if not text.strip():
             result.ok = False

@@ -347,6 +347,18 @@ Objetivo:
   `POST /api/admin/notifications/send-test`, CRUD `/api/admin/email-templates`.
 - El webhook de Stripe genera notificaciones automáticas: `PAYMENT_SUCCESS`,
   `PAYMENT_FAILED`, `SUBSCRIPTION_CANCELED`, `SUBSCRIPTION_EXPIRED`, `PLAN_CHANGED`.
+- **Comprobante de pago:** al completarse un pago (`invoice.payment_succeeded` o
+  `checkout.session.completed` con `payment_status=paid`) se crea el registro en
+  `comprobantes` (si no existe) y se envía un correo de comprobante al
+  `email_contacto` de la institución. Aplica a suscripciones y pagos únicos.
+  La idempotencia es por comprobante (`payment-receipt-{id}`), por lo que un mismo
+  pago no genera correos duplicados aunque lleguen varios eventos.
+- **Plantilla:** si existe una plantilla activa con `codigo = PAYMENT_RECEIPT`
+  (institucional o global) se usa para renderizar el correo; si no, se usa un HTML
+  integrado. Variables disponibles:
+  `institucion_nombre`, `numero_comprobante`, `tipo_comprobante`, `importe`,
+  `moneda`, `fecha_pago`, `plan_nombre`, `descripcion`, `url_factura`,
+  `url_recibo_pdf`, `url_recibo_stripe`.
 
 ## Exportaciones CSV
 
@@ -358,6 +370,16 @@ Objetivo:
 - Token bucket **in-memory por proceso** (`app/core/rate_limit.py`), configurable con
   `RATE_LIMIT_*`. Exento: `/health`, `/ready`, webhook Stripe. No es un límite global
   distribuido; Redis queda como mejora futura (**fuera de alcance MVP**, decisión 2026-09-20m).
+
+## Captcha del formulario público
+
+- `POST /api/public/solicitudes-acceso` admite captcha de **Cloudflare Turnstile**.
+- Se activa con `CAPTCHA_ENABLED=true` y `CAPTCHA_SECRET_KEY`; la URL de verificación
+  se puede sobreescribir con `CAPTCHA_VERIFY_URL` (default: endpoint oficial de Turnstile).
+- Si está activo, el backend valida `captcha_token` antes de persistir: token inválido
+  devuelve `400`; falta de secret o proveedor caído devuelve `503`.
+- El frontend muestra el widget solo si `VITE_TURNSTILE_SITE_KEY` está configurada.
+  Sin site key el formulario sigue funcionando con honeypot y rate limit.
 
 ## Prioridades tecnicas
 

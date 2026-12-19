@@ -144,8 +144,10 @@ class FakeGenerationService:
         self.result = result
         self.calls: List[tuple] = []
 
-    def generate(self, query: str, chunks: List[RetrievedChunk], history=None):
+    def generate(self, query: str, chunks: List[RetrievedChunk], history=None, **kwargs):
         self.calls.append((query, chunks, history))
+        self.kwargs_calls = getattr(self, "kwargs_calls", [])
+        self.kwargs_calls.append(kwargs)
         return self.result or _GenerationResult()
 
 
@@ -348,6 +350,9 @@ def test_voice_llm_success_uses_real_answer(monkeypatch) -> None:
     query, chunks, _history = generation.calls[0]
     assert query == "¿requisitos para matrícula?"
     assert len(chunks) == 1
+    # Voz: salida acotada + instrucción de brevedad para acelerar TTS.
+    assert generation.kwargs_calls[0].get("voice_mode") is True
+    assert generation.kwargs_calls[0].get("max_tokens") == settings.llm_voice_max_tokens
     assert result.assistant_message["modelo_ia"] == "fake-llm-gpt"
     assert audit.logs[0]["modelo_ia"] == "fake-llm-gpt"
     assert audit.logs[0]["observaciones"] == "LLM: OpenRouter (contexto RAG) [voice]"
@@ -698,6 +703,19 @@ def test_chat_judge_enabled_persists_scores(monkeypatch) -> None:
     assert "JUDGE:ok" in result.audit_log["observaciones"]
     assert result.timings_ms["judge"] >= 0
     assert result.timings_ms["service_total"] >= result.timings_ms["judge"]
+    # Sub-etapas diagnósticas siempre presentes (0.0 si los fakes no las reportan).
+    for key in (
+        "history_build",
+        "generation_llm",
+        "generation_overhead",
+        "pii_restore",
+        "persist_assistant",
+        "audit_insert",
+        "message_documents",
+        "handoff",
+        "touch_conversation",
+    ):
+        assert key in result.timings_ms
 
 
 def test_chat_judge_sampling_rate_zero_skips_judge(monkeypatch) -> None:
@@ -813,8 +831,10 @@ def test_chat_uses_institutional_llm_model(monkeypatch) -> None:
             self.calls = []
             instances.append(self)
 
-        def generate(self, query, chunks, history=None):
+        def generate(self, query, chunks, history=None, **kwargs):
             self.calls.append((query, chunks, history))
+            self.kwargs_calls = getattr(self, "kwargs_calls", [])
+            self.kwargs_calls.append(kwargs)
             return _GenerationResult(model=self.model)
 
     monkeypatch.setattr(chat_module, "GenerationService", _FakeGenerationService)
@@ -909,3 +929,113 @@ def test_chat_uses_institutional_judge_model(monkeypatch) -> None:
     assert used
     assert used[-1].model == "institucion/juez-x"
     assert "JUDGE:ok (institucion/juez-x)" in result.audit_log["observaciones"]
+
+
+def test_chat_uses_create_assistant_turn_rpc_when_available(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "embeddings_enabled", True)
+    monkeypatch.setattr(settings, "llm_enabled", True)
+    service, retrieval, md, messages, audit, generation = _make_service(
+        _RetrievalResult([_chunk(10, 0.85)]),
+        generation_result=_GenerationResult(text="Respuesta vía RPC."),
+    )
+    calls = []
+
+    def fake_turn(**kwargs):
+        calls.append(kwargs)
+        message = {
+            "id": 999,
+            "conversacion_id": kwargs["conversation_id"],
+            "rol_mensaje": "ASSISTANT",
+            "contenido_texto": kwargs["content"],
+            "modelo_ia": kwargs["modelo_ia"],
+            "fecha_envio": "2026-01-01T00:00:00Z",
+            "audit_id": "audit-rpc-1",
+        }
+        log = {
+            "id": "audit-rpc-1",
+            "observaciones": kwargs["observaciones"],
+            "modelo_ia": kwargs["modelo_ia"],
+        }
+        return {"assistant_message": message, "audit_log": log}
+
+    messages.create_assistant_turn = fake_turn  # type: ignore[attr-defined]
+    result = service.answer_text_query(_auth(), 1, "¿requisitos?")
+    assert result is not None
+    assert len(calls) == 1
+    assert result.assistant_message["id"] == 999
+    assert result.audit_log["id"] == "audit-rpc-1"
+    assert result.timings_ms["persist_assistant"] == 0.0
+    assert result.timings_ms["audit_insert"] == 0.0
+    assert result.timings_ms["persist_turn_rpc"] >= 0.0
+    # El repositorio de auditoría separado no se usó (la RPC insertó el audit).
+    assert audit.logs == []
+    # La trazabilidad usa los ids devueltos por la RPC.
+    assert md.rows[-1]["mensaje_id"] == 999
+    assert md.rows[-1]["audit_id"] == "audit-rpc-1"
+
+
+def test_chat_does_not_query_users_repository_again(monkeypatch) -> None:
+    """get_auth_context ya resolvió/cacheó el usuario; el pipeline no repite el GET."""
+    monkeypatch.setattr(settings, "embeddings_enabled", True)
+    monkeypatch.setattr(settings, "llm_enabled", True)
+    service, retrieval, md, messages, audit, generation = _make_service(
+        _RetrievalResult([_chunk(10, 0.85)]),
+        generation_result=_GenerationResult(text="ok"),
+    )
+
+    class FailingUsersRepo:
+        def get_or_create_user(self, auth):
+            raise AssertionError("no debe consultar app_users en el pipeline")
+
+    service.users_repository = FailingUsersRepo()  # type: ignore[assignment]
+    result = service.answer_text_query(_auth(), 1, "¿requisitos?")
+    assert result is not None
+    assert result.timings_ms["user_lookup"] == 0.0
+
+
+def test_handoff_creation_deferred_to_background_tasks(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "embeddings_enabled", True)
+    monkeypatch.setattr(settings, "llm_enabled", True)
+    retrieval_result = _RetrievalResult([])  # guard de dominio
+    conv = FakeConversationsRepository({"id": 1, "external_auth_id": "student-1", "institucion_id": 1})
+    messages = FakeMessagesRepository()
+    audit = FakeAuditRepository()
+    md = FakeMessageDocumentsRepository()
+    retrieval = FakeRetrievalService(retrieval_result)
+    generation = FakeGenerationService()
+    handoff = FakeHandoffService(motivo="DOMAIN_OUT_OF_SCOPE")
+    service = ChatService(
+        conversations_repository=conv,
+        messages_repository=messages,
+        audit_repository=audit,
+        feedback_repository=FakeFeedbackRepository(),
+        users_repository=FakeUsersRepository(),
+        retrieval_service=retrieval,
+        message_documents_repository=md,
+        generation_service=generation,
+        handoff_service=handoff,  # type: ignore[arg-type]
+    )
+
+    class FakeBackgroundTasks:
+        def __init__(self) -> None:
+            self.tasks: list[tuple] = []
+
+        def add_task(self, func, *args, **kwargs) -> None:
+            self.tasks.append((func, args, kwargs))
+
+    bg = FakeBackgroundTasks()
+    result = service.answer_text_query(
+        _auth(), 1, "¿cuál es la capital de Francia?", background_tasks=bg
+    )
+    assert result is not None
+    # Aún no se creó el escalamiento (se difirió a background).
+    assert handoff.created == []
+    assert result.timings_ms["handoff"] < 50
+    assert len(bg.tasks) >= 1
+
+    for func, args, kwargs in bg.tasks:
+        func(*args, **kwargs)
+    assert len(handoff.created) == 1
+    assert handoff.created[0]["motivo"] == "DOMAIN_OUT_OF_SCOPE"
+    assert audit.logs
+    assert "HANDOFF:DOMAIN_OUT_OF_SCOPE" in audit.logs[-1]["observaciones"]

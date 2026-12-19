@@ -131,3 +131,54 @@ def test_set_persiste_e_invalida_cache() -> None:
     # Tras `set`, la siguiente lectura refleja el nuevo valor persistido.
     assert service.get_str("judge_enabled") == "false"
     assert repo.set_calls == 1
+
+
+def test_instancias_sin_repo_comparten_cache_por_proceso(monkeypatch) -> None:
+    """Producción crea `ConfigService()` por request: la caché debe ser compartida."""
+    ConfigService.clear_shared_cache()
+    repo = FakeConfigRepo([{"clave": "judge_enabled", "valor": "true", "institucion_id": None}])
+    monkeypatch.setattr(ConfigService, "_get_repo", lambda self: repo)
+    first = ConfigService()
+    second = ConfigService()
+    assert first.get_str("judge_enabled") == "true"
+    assert second.get_str("judge_enabled") == "true"
+    assert repo.get_calls == 1
+    # La invalidación explícita (p. ej. admin PUT /config) afecta a todos.
+    ConfigService().invalidate("judge_enabled")
+    assert second.get_str("judge_enabled") == "true"
+    assert repo.get_calls == 2
+    ConfigService.clear_shared_cache()
+
+
+def test_carga_en_bloque_una_query_para_multiples_claves(monkeypatch) -> None:
+    ConfigService.clear_shared_cache()
+
+    class BulkRepo:
+        def __init__(self) -> None:
+            self.bulk_calls = 0
+            self.get_calls = 0
+
+        def list_effective(self, institucion_id=None):
+            self.bulk_calls += 1
+            return [
+                {"clave": "judge_enabled", "valor": "true", "institucion_id": None},
+                {"clave": "llm_enabled", "valor": "true", "institucion_id": None},
+            ]
+
+        def get_param(self, clave, institucion_id=None):
+            self.get_calls += 1
+            return None
+
+    repo = BulkRepo()
+    monkeypatch.setattr(ConfigService, "_get_repo", lambda self: repo)
+    first = ConfigService()
+    second = ConfigService()
+    assert first.get_bool("judge_enabled") is True
+    assert second.get_bool("llm_enabled") is True
+    assert repo.bulk_calls == 1
+    assert repo.get_calls == 0
+    # Cambio explícito invalida y fuerza recarga en bloque.
+    ConfigService().invalidate("judge_enabled")
+    assert second.get_bool("judge_enabled") is True
+    assert repo.bulk_calls == 2
+    ConfigService.clear_shared_cache()

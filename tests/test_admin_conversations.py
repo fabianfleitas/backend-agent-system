@@ -49,6 +49,15 @@ class FakeConversationsService:
     def count_messages(self, conversation_id):
         return 3
 
+    def get_institution_conversation(self, conversation_id, institucion_id):
+        for c in self.data:
+            if c["id"] == conversation_id and c.get("institucion_id") == institucion_id:
+                return c
+        return None
+
+    def get_messages(self, conversation_id):
+        return []
+
 
 def test_admin_conversations_200_paginated(monkeypatch):
     monkeypatch.setattr(
@@ -105,3 +114,44 @@ def test_admin_conversations_cross_tenant_empty(monkeypatch):
     body = client.get("/api/admin/conversations").json()
     assert body["items"] == []
     assert body["pagination"]["total"] == 0
+
+def test_admin_conversation_detail_200(monkeypatch):
+    monkeypatch.setattr(
+        "app.api.admin.routes.ConversationsService",
+        lambda: FakeConversationsService([_conv(1, TARGET)]),
+    )
+    app = _make_app(AuthContext(external_auth_id="a", institucion_id=TARGET, tipo_miembro="ADMIN"))
+    client = TestClient(app)
+    resp = client.get("/api/admin/conversations/1")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["id"] == 1
+    assert body["external_auth_id"] == "user-1"
+    assert body["messages"] == []
+
+
+def test_admin_conversation_detail_secretaria_allowed(monkeypatch):
+    monkeypatch.setattr(
+        "app.api.admin.routes.ConversationsService",
+        lambda: FakeConversationsService([_conv(1, TARGET)]),
+    )
+    app = _make_app(AuthContext(external_auth_id="s", institucion_id=TARGET, tipo_miembro="SECRETARIA"))
+    client = TestClient(app)
+    assert client.get("/api/admin/conversations/1").status_code == 200
+
+
+def test_admin_conversation_detail_cross_tenant_404(monkeypatch):
+    monkeypatch.setattr(
+        "app.api.admin.routes.ConversationsService",
+        lambda: FakeConversationsService([_conv(5, 999)]),
+    )
+    app = _make_app(AuthContext(external_auth_id="a", institucion_id=TARGET, tipo_miembro="ADMIN"))
+    client = TestClient(app)
+    assert client.get("/api/admin/conversations/5").status_code == 404
+
+
+def test_admin_conversation_detail_requires_membership(monkeypatch):
+    monkeypatch.setattr("app.api.admin.routes.ConversationsService", lambda: FakeConversationsService([]))
+    app = _make_app(AuthContext(external_auth_id="p", institucion_id=None, is_platform_admin=True))
+    client = TestClient(app)
+    assert client.get("/api/admin/conversations/1").status_code == 403

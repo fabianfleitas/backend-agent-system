@@ -158,3 +158,41 @@ def test_list_conversations_excludes_hidden_by_default() -> None:
 
     all_listed = repo.list_conversations("user-1", include_hidden=True, institucion_id=1)
     assert {c["id"] for c in all_listed} == {visible["id"], hidden["id"]}
+
+
+def test_count_messages_by_conversation_ids_una_consulta(monkeypatch):
+    from app.repositories.messages_repository import MessagesRepository
+
+    class FakeResp:
+        data = [
+            {"conversacion_id": 1},
+            {"conversacion_id": 1},
+            {"conversacion_id": 2},
+        ]
+
+    class FakeQuery:
+        def __init__(self):
+            self.calls = []
+
+        def select(self, cols):
+            self.calls.append(("select", cols))
+            return self
+
+        def in_(self, field, values):
+            self.calls.append(("in", field, list(values)))
+            return self
+
+        def execute(self):
+            return FakeResp()
+
+    query = FakeQuery()
+
+    class FakeClient:
+        def table(self, name):
+            query.calls.append(("table", name))
+            return query
+
+    repo = MessagesRepository(client=FakeClient())
+    counts = repo.count_messages_by_conversation_ids([1, 2, 3])
+    assert counts == {1: 2, 2: 1, 3: 0}
+    assert ("in", "conversacion_id", [1, 2, 3]) in query.calls

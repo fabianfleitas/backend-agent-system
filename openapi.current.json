@@ -1,6 +1,37 @@
 {
   "components": {
     "schemas": {
+      "AdminConversationDetailOut": {
+        "properties": {
+          "external_auth_id": {
+            "title": "External Auth Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/MessageOut"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "external_auth_id",
+          "messages"
+        ],
+        "title": "AdminConversationDetailOut",
+        "type": "object"
+      },
       "AdminConversationOut": {
         "properties": {
           "external_auth_id": {
@@ -5138,6 +5169,64 @@
           }
         },
         "summary": "List Admin Conversations",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/api/admin/conversations/{conversation_id}": {
+      "get": {
+        "operationId": "get_admin_conversation_api_admin_conversations__conversation_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "title": "Conversation Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminConversationDetailOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Admin Conversation",
         "tags": [
           "admin"
         ]
