@@ -296,3 +296,66 @@ def test_aviso_falla_suave(monkeypatch):
 
     assert solicitud["id"] == 42
     assert len(repo.payloads) == 1
+
+
+def _unico_aviso(monkeypatch, payload: SolicitudAccesoIn) -> dict:
+    """Crea una solicitud con un notifier falso y devuelve los kwargs del aviso."""
+    monkeypatch.setattr(settings, "platform_notifications_email", "")
+    monkeypatch.setattr(settings, "solicitudes_email", "equipo@voxia.py")
+    notifier = FakeNotifier()
+    svc = SolicitudAccesoService(repo=FakeRepo(), notifier=notifier)
+    svc.crear(payload, origen="https://landing.example")
+    assert len(notifier.calls) == 1
+    return notifier.calls[0][1]
+
+
+def test_aviso_no_muestra_origen(monkeypatch):
+    aviso = _unico_aviso(monkeypatch, _payload())
+
+    # El origen se persiste, pero no debe aparecer en ninguna versión del correo.
+    assert "Origen" not in aviso["contenido_texto"]
+    assert "landing.example" not in aviso["contenido_texto"]
+    assert "Origen" not in aviso["contenido"]
+    assert "landing.example" not in aviso["contenido"]
+
+
+def test_aviso_html_es_una_tarjeta_con_los_datos(monkeypatch):
+    aviso = _unico_aviso(monkeypatch, _payload())
+
+    html_correo = aviso["contenido"]
+    assert "Universidad Ejemplo" in html_correo
+    assert "Ana Pérez" in html_correo
+    assert 'href="mailto:ana@ejemplo.edu.py"' in html_correo
+    assert 'href="tel:+595981000000"' in html_correo
+    assert "1200" in html_correo
+    assert "Necesitamos habilitar el panel para secretaría." in html_correo
+    # `created_at` viene en UTC desde Supabase y se muestra tal cual.
+    assert "04/10/2026 00:00 UTC" in html_correo
+    assert "<pre>" not in html_correo
+
+
+def test_aviso_html_escapa_campos_del_formulario(monkeypatch):
+    aviso = _unico_aviso(
+        monkeypatch,
+        _payload(
+            institucion_nombre='<script>alert("x")</script>',
+            telefono='+595981"onmouseover="alert(1)',
+            mensaje="<b>Hola</b>\nSegunda línea",
+        ),
+    )
+
+    html_correo = aviso["contenido"]
+    assert "<script>alert" not in html_correo
+    assert "<b>Hola</b>" not in html_correo
+    assert "&lt;b&gt;Hola&lt;/b&gt;" in html_correo
+    # El salto de línea del mensaje se conserva en el texto plano.
+    assert "Mensaje: <b>Hola</b>\nSegunda línea" in aviso["contenido_texto"]
+
+
+def test_aviso_omite_campos_vacios(monkeypatch):
+    aviso = _unico_aviso(monkeypatch, _payload(telefono=None, mensaje=None))
+
+    assert "Teléfono" not in aviso["contenido_texto"]
+    assert "Teléfono" not in aviso["contenido"]
+    assert "Mensaje" not in aviso["contenido_texto"]
+    assert "Mensaje del solicitante" not in aviso["contenido"]
