@@ -3,7 +3,16 @@ from __future__ import annotations
 """Tests de notificaciones automáticas del webhook Stripe (PAYMENT_SUCCESS/FAILED,
 SUBSCRIPTION_CANCELED/EXPIRED, PLAN_CHANGED) + idempotencia."""
 
+import pytest
+
+from app.core.config import settings
 from app.services.stripe_webhook_service import StripeWebhookService
+
+
+@pytest.fixture(autouse=True)
+def _sin_casilla_plataforma(monkeypatch):
+    """Aísla los tests del valor real de PLATFORM_NOTIFICATIONS_EMAIL del .env."""
+    monkeypatch.setattr(settings, "platform_notifications_email", "")
 
 
 class FakeEventsRepo:
@@ -328,3 +337,38 @@ def test_receipt_deduplicated_between_checkout_and_invoice():
     receipts = [d for d in notif.details if d["tipo"] == "PAYMENT_SUCCESS"]
     assert len(receipts) == 1
     assert receipts[0]["clave_idempotencia"].startswith("payment-receipt-")
+
+def test_payment_success_envia_copia_a_plataforma(monkeypatch):
+    monkeypatch.setattr(settings, "platform_notifications_email", "plataforma@voxia.py")
+    notif = FakeNotifications()
+    svc = _svc(notif)
+    svc.handle_event({
+        "id": "evt_pay_copy",
+        "type": "invoice.payment_succeeded",
+        "data": {"object": {"id": "in_1", "subscription": "sub_1", "status": "paid", "amount_paid": 1000, "currency": "usd", "customer": "cus_1", "status_transitions": {"paid_at": "2026-08-01T00:00:00Z"}, "number": "INV-001"}},
+    })
+    copias = [d for d in notif.details if d["destinatario"] == "plataforma@voxia.py"]
+    assert len(copias) == 1
+    assert copias[0]["tipo"] == "PAYMENT_SUCCESS"
+    assert copias[0]["clave_idempotencia"].endswith(":platform")
+
+
+def test_checkout_envia_copia_a_plataforma(monkeypatch):
+    monkeypatch.setattr(settings, "platform_notifications_email", "plataforma@voxia.py")
+    notif = FakeNotifications()
+    svc = _svc(notif)
+    svc.handle_event(_checkout_event("evt_checkout_copy"))
+    copias = [
+        d for d in notif.details
+        if d["tipo"] == "PAYMENT_SUCCESS" and d["destinatario"] == "plataforma@voxia.py"
+    ]
+    assert len(copias) == 1
+    assert "Universidad Demo" in copias[0]["contenido_texto"]
+
+
+def test_sin_copia_si_plataforma_es_destinatario_institucional(monkeypatch):
+    monkeypatch.setattr(settings, "platform_notifications_email", "billing@inst.edu")
+    notif = FakeNotifications()
+    svc = _svc(notif)
+    svc.handle_event(_sub_event("evt_same", "customer.subscription.deleted", "canceled"))
+    assert not any((c[2] or "").endswith(":platform") for c in notif.calls)

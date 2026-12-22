@@ -1,9 +1,10 @@
 """Rutas administrativas de SMTP y notificaciones (prefijo `/api/admin`).
 
-Configuración SMTP institucional, bandeja de notificaciones persistidas y envío
-de correo de prueba. Todas las rutas usan guard `get_admin_auth`
-(ADMIN|SECRETARIA); la modificación SMTP puede devolver 403 si el servicio
-rechaza el permiso. Las acciones sensibles se auditan con `record_action`.
+Configuración SMTP (institucional para admins de institución; global para el
+platform admin), bandeja de notificaciones persistidas y envío de correo de
+prueba. Las rutas de SMTP y envío de prueba usan `get_smtp_admin_auth`
+(staff ADMIN|SECRETARIA o platform admin); el listado usa `get_admin_auth`.
+Las acciones sensibles se auditan con `record_action`.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.core.security import AuthContext, get_admin_auth
+from app.core.security import AuthContext, get_admin_auth, get_smtp_admin_auth
 from app.schemas.admin import NotificationOut, SendTestIn, SmtpConfigIn, SmtpConfigOut
 from app.schemas.common import PaginatedResponse, PaginationMeta
 from app.services.audit_service import record_action
@@ -74,7 +75,7 @@ def _notification_out(n: dict) -> NotificationOut:
 
 
 @router.get("/smtp", response_model=SmtpConfigOut)
-def get_smtp(auth: AuthContext = Depends(get_admin_auth)) -> SmtpConfigOut:
+def get_smtp(auth: AuthContext = Depends(get_smtp_admin_auth)) -> SmtpConfigOut:
     """Obtiene la configuración SMTP de la institución del admin.
 
     Guard: staff ADMIN|SECRETARIA. 404 si la institución no tiene SMTP configurado.
@@ -88,23 +89,21 @@ def get_smtp(auth: AuthContext = Depends(get_admin_auth)) -> SmtpConfigOut:
 @router.put("/smtp", response_model=SmtpConfigOut)
 def update_smtp(
     payload: SmtpConfigIn,
-    auth: AuthContext = Depends(get_admin_auth),
+    auth: AuthContext = Depends(get_smtp_admin_auth),
 ) -> SmtpConfigOut:
-    """Crea/actualiza la configuración SMTP institucional.
+    """Crea/actualiza la configuración SMTP del actor.
 
-    Guard: staff ADMIN|SECRETARIA; 403 si el servicio exige un rol superior.
+    Guard: staff ADMIN|SECRETARIA; un admin institucional guarda la config de
+    su institución y el platform admin la config global (`institucion_id` NULL).
     Efecto secundario: auditoría `SMTP_UPDATE` (sin guardar la contraseña en el
     snapshot de auditoría).
     """
-    try:
-        config = _get_service().update_smtp_config(auth, payload)
-    except PermissionError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    config = _get_service().update_smtp_config(auth, payload)
     record_action(
         "SMTP_UPDATE",
         auth,
         entidad="smtp_config",
-        entidad_id=auth.institucion_id,
+        entidad_id=config.get("institucion_id"),
         despues=_smtp_snapshot(payload),
         detalle=f"servidor={payload.servidor} remitente={payload.correo_remitente}",
     )
@@ -134,7 +133,7 @@ def list_notifications(
 @router.post("/notifications/send-test", response_model=NotificationOut)
 def send_test(
     payload: SendTestIn,
-    auth: AuthContext = Depends(get_admin_auth),
+    auth: AuthContext = Depends(get_smtp_admin_auth),
 ) -> NotificationOut:
     """Envía un correo de prueba con la configuración SMTP de la institución.
 

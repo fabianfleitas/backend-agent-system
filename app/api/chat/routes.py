@@ -13,9 +13,10 @@ import asyncio
 import base64
 import json
 import logging
+from concurrent.futures import Future, ThreadPoolExecutor
 import time
 import uuid
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import (
     APIRouter,
@@ -41,8 +42,9 @@ from app.schemas.chat import ChatQueryIn, ChatQueryOut, ChatRegenerateIn, ChatRe
 from app.schemas.common import AudioInteractionOut, ChatFeedbackIn, ChatFeedbackOut, MessageOut, SourceOut
 from app.services.audio_service import AudioService
 from app.services.chat_service import ChatService
-from app.services.synthesis_service import SynthesisService
+from app.services.synthesis_service import SynthesisResult, SynthesisService
 from app.services.transcription_service import TranscriptionService
+from app.services.voice_tts_session import VoiceTtsSession
 
 logger = logging.getLogger(__name__)
 
@@ -460,9 +462,19 @@ async def chat_voice_stream(
     - `delta`: texto incremental del LLM (ya restaurado de PII).
     - `done`: `ChatVoiceOut` completo (incluye `audio_base64` si TTS funcionó).
     - `error`: fallo controlado (`detail`, `status` opcional).
-    El TTS sigue siendo una sola llamada al final (sin partir frases). La
-    persistencia de audio y las tareas de chat se difieren tras la respuesta.
+    El TTS arranca apenas está lista la respuesta (callback `on_answer_ready`) y
+    se solapa con la persistencia del turno; la persistencia de audio y las
+    tareas de chat se difieren tras la respuesta.
     """
+    handler_started_at = time.perf_counter()
+    request_ctx = get_audit_request_context()
+    preflight_started_at = (
+        request_ctx.started_at
+        if request_ctx is not None and request_ctx.started_at is not None
+        else handler_started_at
+    )
+    # Dependencias FastAPI (auth + parseo multipart) ya corrieron antes del handler.
+    preflight_deps_ms = (handler_started_at - preflight_started_at) * 1000.0
     if not consent_external_processing:
         _require_voice_consent(False, audit_repository, auth, conversation_id)
     if auth.institucion_id is None and not auth.is_platform_admin:
@@ -470,38 +482,101 @@ async def chat_voice_stream(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Institution membership required",
         )
+    conversation_started = time.perf_counter()
     conversation = await run_in_threadpool(
         chat_service.get_owned_conversation,
         conversation_id,
         auth.external_auth_id,
         auth.institucion_id,
     )
+    preflight_conversation_ms = (time.perf_counter() - conversation_started) * 1000.0
     if not conversation:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found"
         )
     # Consentimiento auditable ANTES de cualquier llamada externa (fail-closed).
-    _require_voice_consent(
-        consent_external_processing, audit_repository, auth, conversation_id
+    # Se registra en threadpool y se solapa con la lectura del audio para no
+    # bloquear el event loop.
+    consent_audio_started = time.perf_counter()
+    audio_bytes, _ = await asyncio.gather(
+        audio.read(),
+        run_in_threadpool(
+            _require_voice_consent,
+            consent_external_processing,
+            audit_repository,
+            auth,
+            conversation_id,
+        ),
     )
-
-    audio_bytes = await audio.read()
+    preflight_consent_audio_ms = (
+        time.perf_counter() - consent_audio_started
+    ) * 1000.0
     source_filename = audio.filename or "audio"
     source_content_type = audio.content_type
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     request_started = time.perf_counter()
+    preflight_ms = (request_started - preflight_started_at) * 1000.0
 
     def _push(kind: str, data: Any) -> None:
         loop.call_soon_threadsafe(queue.put_nowait, (kind, data))
 
-    def _emit_delta(text: str) -> None:
-        if text:
-            _push("delta", text)
-
     def _worker() -> None:
-        timings: dict[str, float] = {}
+        timings: dict[str, float] = {
+            "preflight_deps": preflight_deps_ms,
+            "preflight_conversation": preflight_conversation_ms,
+            "preflight_consent_audio": preflight_consent_audio_ms,
+        }
+        tts_chunks_sent = 0
+        tts_first_chunk_at: Optional[float] = None
+        tts_session: Optional[VoiceTtsSession] = None
+
+        def _on_tts_chunk(chunk: bytes, content_type: str) -> None:
+            nonlocal tts_chunks_sent, tts_first_chunk_at
+            if not chunk:
+                return
+            if tts_first_chunk_at is None:
+                tts_first_chunk_at = time.perf_counter()
+            tts_chunks_sent += 1
+            _push(
+                "audio_chunk",
+                {
+                    "audio": base64.b64encode(chunk).decode("ascii"),
+                    "content_type": content_type,
+                },
+            )
+
+        def _get_tts_session() -> Optional[VoiceTtsSession]:
+            nonlocal tts_session
+            if not settings.tts_enabled:
+                return None
+            if tts_session is None:
+                tts_session = VoiceTtsSession(
+                    synthesis_service,
+                    _on_tts_chunk,
+                    sentence_streaming_enabled=bool(
+                        settings.tts_sentence_streaming_enabled
+                        and settings.tts_stream_enabled
+                    ),
+                    first_sentence_min_chars=settings.tts_first_sentence_min_chars,
+                    segment_max_chars=settings.tts_segment_max_chars,
+                )
+            return tts_session
+
+        def _emit_delta(text: str) -> None:
+            if not text:
+                return
+            _push("delta", text)
+            session = _get_tts_session()
+            if session is not None:
+                session.feed_text(text)
+
+        def _on_answer_ready(text: str) -> None:
+            session = _get_tts_session()
+            if session is not None:
+                session.finish(text)
+
         try:
             stt_started = time.perf_counter()
             if settings.stt_enabled:
@@ -547,6 +622,7 @@ async def chat_voice_stream(
                 background_tasks=background_tasks,
                 on_delta=_emit_delta,
                 prepared_conversation=conversation,
+                on_answer_ready=_on_answer_ready,
             )
             timings["chat"] = (time.perf_counter() - chat_started) * 1000.0
             if not result:
@@ -570,12 +646,50 @@ async def chat_voice_stream(
             response_audio_bytes = b""
             response_content_type = "audio/wav"
             tts_started = time.perf_counter()
+            tts_first_chunk_ms = 0.0
+            synth: Optional[SynthesisResult] = None
             if settings.tts_enabled:
-                synth = synthesis_service.synthesize(result.response)
+                session = _get_tts_session()
+                if session is not None:
+                    # Idempotente: en el pipeline real `finish` ya se invocó vía
+                    # `on_answer_ready` antes de persistir; si el fake/servicio no
+                    # llamó el callback, se completa acá con la respuesta final.
+                    session.finish(result.response)
+                    tts_submit_at = session.first_submit_at
+                    if tts_submit_at is not None:
+                        tts_started = tts_submit_at
+                        timings["tts_first_start"] = (
+                            tts_submit_at - preflight_started_at
+                        ) * 1000.0
+                    synth = session.finalize()
+                    timings["tts_segments"] = float(session.segment_count)
+                if synth is None:
+                    synth = SynthesisResult(
+                        audio_bytes=b"",
+                        content_type="audio/wav",
+                        model="tts",
+                        ok=False,
+                        error="tts session unavailable",
+                    )
+                tts_first_chunk_ms = float(getattr(synth, "first_chunk_ms", 0.0) or 0.0)
                 if synth.ok:
                     response_audio_bytes = synth.audio_bytes
                     response_content_type = synth.content_type
                 else:
+                    partial_audio = bool(
+                        tts_chunks_sent and getattr(synth, "audio_bytes", b"")
+                    )
+                    if partial_audio:
+                        # TTS SSE cortado a mitad: conservar lo ya emitido.
+                        response_audio_bytes = synth.audio_bytes
+                        response_content_type = synth.content_type
+                        _push(
+                            "warning",
+                            {
+                                "code": "TTS_FAILED_PARTIAL",
+                                "detail": "El audio se interrumpió y se conservó lo recibido.",
+                            },
+                        )
                     logger.warning(
                         "TTS failed conversation_id=%s model=%s error=%s",
                         conversation_id,
@@ -588,6 +702,8 @@ async def chat_voice_stream(
                         f"{current} | TTS_FAILED: {synth.error}",
                     )
             timings["tts"] = (time.perf_counter() - tts_started) * 1000.0
+            if tts_first_chunk_ms:
+                timings["tts_first_chunk"] = tts_first_chunk_ms
 
             audio_base64 = None
             audio_content_type = None
@@ -625,6 +741,12 @@ async def chat_voice_stream(
             ).model_dump(mode="json")
             total_ms = (time.perf_counter() - request_started) * 1000.0
             timings["total"] = total_ms
+            timings["preflight"] = preflight_ms
+            timings["total_client"] = (time.perf_counter() - preflight_started_at) * 1000.0
+            if tts_first_chunk_at is not None:
+                timings["time_to_first_audio"] = (
+                    tts_first_chunk_at - preflight_started_at
+                ) * 1000.0
             logger.info(
                 "voice_stream_timing conversation_id=%s audit_id=%s total_ms=%.1f stages_ms=%s",
                 result.conversation_id,
@@ -639,6 +761,8 @@ async def chat_voice_stream(
             )
             _push("error", {"detail": "No fue posible procesar la consulta."})
         finally:
+            if tts_session is not None:
+                tts_session.abort()
             _push("end", None)
 
     async def _event_generator():
@@ -655,6 +779,8 @@ async def chat_voice_stream(
                     yield _sse_event("delta", {"text": data})
                 elif kind == "stt":
                     yield _sse_event("stt", data)
+                elif kind == "audio_chunk":
+                    yield _sse_event("audio_chunk", data)
                 elif kind == "done":
                     if deltas_sent == 0:
                         final_text = data.get("response") or ""

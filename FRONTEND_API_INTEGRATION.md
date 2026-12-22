@@ -505,6 +505,9 @@ data: {"transcription":"...","transcription_model":"...","duration":3.9}
 event: delta
 data: {"text":"Según el reglamento, "}
 
+event: audio_chunk
+data: {"audio":"<base64 mp3>","content_type":"audio/mpeg"}   (solo si TTS streaming SSE está activo)
+
 event: warning
 data: {"code":"LLM_FAILED_PARTIAL","detail":"..."}   (solo si el LLM se cortó con parcial)
 
@@ -515,7 +518,7 @@ event: error
 data: {"detail":"...","status":503}
 ```
 
-- `stt` llega al terminar la transcripción; `delta` mientras el LLM responde (texto ya restaurado de PII); `done` tras sintetizar TTS (una sola llamada, sin partir frases) y programar la persistencia de audio en background.
+- `stt` llega al terminar la transcripción; `delta` mientras el LLM responde (texto ya restaurado de PII); si `TTS_STREAM_ENABLED=true` y el modelo soporta SSE (p. ej. `elevenlabs/eleven-flash-v2.5` con `gD1IexrzCvsXPHUuT0s3`, voz nativa en español es-US), `audio_chunk` llega progresivamente durante la síntesis TTS y `done` incluye igualmente `audio_base64` completo para compatibilidad/repetición; con otros modelos hay fallback automático a síntesis normal (sin `audio_chunk`). Con `TTS_SENTENCE_STREAMING_ENABLED=true` (y `TTS_STREAM_ENABLED=true`) el primer `audio_chunk` puede llegar durante los `delta` (la primera oración se sintetiza mientras el LLM sigue generando); el resto se sintetiza como segundo segmento y los chunks/`audio_base64` se entregan siempre en orden y concatenados. El contrato SSE no cambia. `done` se emite tras TTS y programa la persistencia de audio en background.
 - Si TTS falla: `done` sin `audio_base64` y `TTS_FAILED` en `observaciones` (degradación graceful).
 - Si STT falla: `error` con `status=503` (HTTP ya es 200 por el stream), sin llamar al chat.
 - El frontend muestra la transcripción y la respuesta incremental, y cae a `/api/chat/voice` si el endpoint no existe (404/405/501) antes del primer delta. El endpoint JSON clásico sigue disponible.
@@ -619,8 +622,9 @@ Consideraciones para UI:
 #### Sintesis de voz (TTS)
 
 Con `TTS_ENABLED=true`, la respuesta del asistente se sintetiza a audio (modelo `tts_model`, por
-defecto `hexgrad/kokoro-82m` con voz `ef_dora` - español femenino, formato mp3) apuntando a
-`POST /api/v1/audio/speech` de OpenRouter y se almacena en `audio_interactions.ruta_audio_respuesta`.
+Valores por defecto del codigo: `tts_model=hexgrad/kokoro-82m` con voz `ef_dora` (español
+femenino); el `.env` del proyecto usa `elevenlabs/eleven-flash-v2.5` con la voz nativa es-US
+`gD1IexrzCvsXPHUuT0s3` (Sara Martin) y formato mp3, apuntando a `POST /api/v1/audio/speech` de OpenRouter y se almacena en `audio_interactions.ruta_audio_respuesta`.
 Si la sintesis falla, la respuesta degrada con graceful: se devuelve el `response` de texto, el
 audio de respuesta queda vacio, se registra `WARNING` y se anota `TTS_FAILED` en
 `audit_logs.observaciones`.
@@ -756,10 +760,15 @@ Respuesta:
   "tipo_miembro": "ESTUDIANTE",
   "is_platform_admin": false,
   "nombre_institucion": "Institución Ejemplo",
+  "suscripcion_estado": "ACTIVE",
+  "suscripcion_vigente": true,
   "created_at": "2026-06-12T18:30:00.000000Z",
   "updated_at": "2026-06-12T18:30:00.000000Z"
 }
 ```
+
+- `suscripcion_estado` / `suscripcion_vigente`: estado de la suscripción más reciente de la institución del usuario (`ACTIVE`/`TRIAL` y `fecha_vencimiento` futura ⇒ `suscripcion_vigente=true`; `EXPIRED`/`CANCELLED`/`SUSPENDED`/`PENDING_PAYMENT` o sin suscripción ⇒ `false`). Sin membresía institucional: `null`/`false`.
+- Lo usa **solo el admin-dashboard** para bloquear el panel cuando la suscripción está vencida (el `student-module` no consulta estos campos y sigue operativo). El backend no restringe endpoints por suscripción.
 
 Roles devueltos:
 

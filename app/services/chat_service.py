@@ -322,6 +322,7 @@ class ChatService:
         background_tasks: Optional[Any] = None,
         on_delta: Optional[Any] = None,
         prepared_conversation: Optional[dict] = None,
+        on_answer_ready: Optional[Any] = None,
     ) -> Optional[ChatResult]:
         """Procesa una consulta de voz con la transcripcion ya obtenida por STT.
 
@@ -340,6 +341,7 @@ class ChatService:
             background_tasks=background_tasks,
             on_delta=on_delta,
             prepared_conversation=prepared_conversation,
+            on_answer_ready=on_answer_ready,
         )
 
     def _answer_query(
@@ -351,6 +353,7 @@ class ChatService:
         background_tasks: Optional[Any] = None,
         on_delta: Optional[Any] = None,
         prepared_conversation: Optional[dict] = None,
+        on_answer_ready: Optional[Any] = None,
     ) -> Optional[ChatResult]:
         """Pipeline completo de respuesta para una consulta (texto o voz real).
 
@@ -447,9 +450,18 @@ class ChatService:
             else None
         )
 
+        generation_started_holder: dict[str, Optional[float]] = {"value": None}
+        first_delta_recorded = False
+
         def _emit_delta(chunk: str) -> None:
+            nonlocal first_delta_recorded
             if on_delta is None or not chunk:
                 return
+            if not first_delta_recorded and generation_started_holder["value"] is not None:
+                timings_ms["generation_ttft"] = (
+                    time.perf_counter() - generation_started_holder["value"]
+                ) * 1000.0
+                first_delta_recorded = True
             if stream_restorer is not None:
                 safe = stream_restorer.feed(chunk)
                 if safe:
@@ -465,16 +477,35 @@ class ChatService:
                 on_delta(tail)
 
         phase_started = time.perf_counter()
-        # El mensaje USER se persiste siempre con el texto original; el anonimizado
-        # se guarda aparte para auditoria y trazabilidad.
-        user_message = self.messages_repository.create_message(
-            conversation_id=conversation_id,
-            external_auth_id=auth.external_auth_id,
-            role="USER",
-            content=message,
-            contenido_anonimizado=contenido_anonimizado,
-        )
-        timings_ms["user_message_persistence"] = (time.perf_counter() - phase_started) * 1000.0
+
+        def _persist_user_message() -> dict:
+            started = time.perf_counter()
+            row = self.messages_repository.create_message(
+                conversation_id=conversation_id,
+                external_auth_id=auth.external_auth_id,
+                role="USER",
+                content=message,
+                contenido_anonimizado=contenido_anonimizado,
+            )
+            timings_ms["user_message_persistence"] = (
+                time.perf_counter() - started
+            ) * 1000.0
+            return row
+
+        # Con retrieval activo, el mensaje USER se persiste en paralelo con la
+        # consulta de embedding/RAG (su id solo hace falta al construir el
+        # historial y persistir el turno ASSISTANT, que esperan al future).
+        parallel_retrieval = bool(settings.embeddings_enabled and not pii_fail_closed)
+        persist_pool = None
+        user_message_future = None
+        user_message: Optional[dict] = None
+        if parallel_retrieval:
+            from concurrent.futures import ThreadPoolExecutor
+
+            persist_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat-persist")
+            user_message_future = persist_pool.submit(_persist_user_message)
+        else:
+            user_message = _persist_user_message()
 
         start = time.perf_counter()
         embedding_model = None
@@ -497,6 +528,7 @@ class ChatService:
         generation_chars = 0
         timings_ms["history_build"] = 0.0
         timings_ms["generation_llm"] = 0.0
+        timings_ms["generation_ttft"] = 0.0
         timings_ms["generation_overhead"] = 0.0
         timings_ms["pii_restore"] = 0.0
         if pii_fail_closed:
@@ -517,21 +549,39 @@ class ChatService:
             timings_ms["llm_config"] = (time.perf_counter() - config_started) * 1000.0
             history: List[dict] = []
             history_future = None
-            executor = None
-            if settings.embeddings_enabled and llm_enabled:
-                from concurrent.futures import ThreadPoolExecutor
-
-                def _timed_history() -> List[dict]:
-                    # Se mide el costo propio de la lectura (no la espera), para
-                    # saber cuánto sumaría si no estuviera solapada.
-                    started = time.perf_counter()
-                    built = self._build_history(conversation_id, user_message["id"])
-                    timings_ms["history_build"] = (time.perf_counter() - started) * 1000.0
-                    return built
-
-                executor = ThreadPoolExecutor(max_workers=1)
-                history_future = executor.submit(_timed_history)
             try:
+                if persist_pool is not None and llm_enabled:
+                    voice_history = origin == "voice"
+                    history_token_limit = (
+                        int(getattr(settings, "llm_voice_history_max_tokens", 300) or 0)
+                        if voice_history
+                        else None
+                    )
+                    history_message_limit = (
+                        int(getattr(settings, "llm_voice_history_max_messages", 2) or 0)
+                        if voice_history
+                        else None
+                    )
+
+                    def _timed_history() -> List[dict]:
+                        # Espera la persistencia USER (en el mismo pool) y recién
+                        # entonces arma el historial excluyendo el mensaje actual.
+                        row = (
+                            user_message_future.result()
+                            if user_message_future is not None
+                            else user_message
+                        )
+                        started = time.perf_counter()
+                        built = self._build_history(
+                            conversation_id,
+                            row["id"],
+                            max_tokens=history_token_limit,
+                            max_messages=history_message_limit,
+                        )
+                        timings_ms["history_build"] = (time.perf_counter() - started) * 1000.0
+                        return built
+
+                    history_future = persist_pool.submit(_timed_history)
                 retrieval_started = time.perf_counter()
                 # Retrieval aislado por institucion; solo se ejecuta si embeddings esta ON.
                 retrieved = self.retrieval_service.retrieve(query_text, auth.institucion_id) if settings.embeddings_enabled else None
@@ -540,13 +590,15 @@ class ChatService:
                 # reportados por RetrievalService; compatibles con fakes de tests.
                 for sub_stage, sub_ms in (getattr(retrieved, "timings_ms", None) or {}).items():
                     timings_ms[f"retrieval_{sub_stage}"] = float(sub_ms or 0.0)
+                if user_message_future is not None:
+                    user_message = user_message_future.result()
                 if history_future is not None:
                     # El historial se leyó en paralelo con el retrieval: solo
                     # agrega tiempo si fue más lento que el retrieval.
                     history = history_future.result()
             finally:
-                if executor is not None:
-                    executor.shutdown(wait=False)
+                if persist_pool is not None:
+                    persist_pool.shutdown(wait=False)
             if retrieved is not None and not retrieved.ok:
                 # Fallo del retrieval (p.ej. Supabase/embeddings caidos): fallback mock
                 # controlado para no romper la conversacion.
@@ -576,6 +628,13 @@ class ChatService:
                     handoff_resumen = message
             elif retrieved is not None and retrieved.ok:
                 embedding_model = settings.embedding_model
+                if origin == "voice":
+                    max_voice_chunks = int(
+                        getattr(settings, "llm_voice_max_context_chunks", 2) or 0
+                    )
+                    if max_voice_chunks > 0 and len(retrieved.chunks) > max_voice_chunks:
+                        retrieved.chunks = retrieved.chunks[:max_voice_chunks]
+                        retrieved.total = len(retrieved.chunks)
                 # Fuentes expuestas al cliente; el score se acota a [0, 1].
                 sources = [
                     {
@@ -587,7 +646,9 @@ class ChatService:
                     for chunk in retrieved.chunks
                 ]
                 generation_service = (
-                    self._generation_service_for(config, auth.institucion_id)
+                    self._generation_service_for(
+                        config, auth.institucion_id, origin=origin
+                    )
                     if llm_enabled
                     else self.generation_service
                 )
@@ -604,6 +665,7 @@ class ChatService:
                     if on_delta is not None:
                         generation_kwargs["on_delta"] = _emit_delta
                     generation_started = time.perf_counter()
+                    generation_started_holder["value"] = generation_started
                     generation = generation_service.generate(
                         query_text,
                         retrieved.chunks,
@@ -753,6 +815,22 @@ class ChatService:
             )
             if handoff_motivo:
                 handoff_resumen = message
+
+        # Aviso temprano con la respuesta final ya desanonimizada: la ruta de
+        # voz lo usa para arrancar TTS en paralelo con la persistencia del turno.
+        callback_started = time.perf_counter()
+        if on_answer_ready is not None:
+            try:
+                on_answer_ready(answer)
+            except Exception as exc:  # noqa: BLE001 - no debe tumbar la respuesta
+                logger.warning(
+                    "on_answer_ready callback failed conversation_id=%s error=%s",
+                    conversation_id,
+                    exc,
+                )
+        timings_ms["answer_ready_callback"] = (
+            time.perf_counter() - callback_started
+        ) * 1000.0
 
         phase_started = time.perf_counter()
         assistant_msg = None
@@ -1224,26 +1302,50 @@ class ChatService:
         self,
         config: ConfigService,
         institucion_id: Optional[int],
+        origin: str = "text",
     ) -> GenerationService:
         """Resuelve el modelo de generación con precedencia institucional.
 
         Orden: institución > global (`config_parametros`) > `settings`/.env.
+        Para `origin="voice"`, si `llm_voice_model` está definido (institución,
+        global o `.env`) se usa ese modelo con `llm_voice_reasoning_effort`
+        (default `""`, sin razonamiento) para evitar modelos cuyo streaming de
+        contenido llega en ráfaga al final. Si no hay override de voz, aplica el
+        modelo normal `llm_model`.
         Si el servicio fue inyectado (tests), se respeta sin cambios.
-        Si el modelo resuelto coincide con el actual reutiliza la instancia; si no,
-        crea un GenerationService nuevo con temperatura/max_tokens/system_prompt
-        del servicio base (solo cambia el modelo).
+        Si el modelo resuelto coincide con el actual y el razonamiento efectivo
+        también, reutiliza la instancia; si no, crea un GenerationService nuevo
+        conservando temperatura/max_tokens/system_prompt del servicio base.
         """
         if self._generation_service_injected:
             return self.generation_service
         model = config.get_str("llm_model", institucion_id, settings.llm_model)
-        if model == self.generation_service.model:
+        voice_reasoning: Optional[str] = None
+        if origin == "voice":
+            voice_model = config.get_str(
+                "llm_voice_model", institucion_id, settings.llm_voice_model or ""
+            )
+            if voice_model:
+                model = voice_model
+                voice_reasoning = config.get_str(
+                    "llm_voice_reasoning_effort",
+                    institucion_id,
+                    settings.llm_voice_reasoning_effort or "",
+                )
+        current_reasoning = getattr(self.generation_service, "reasoning_effort", "") or ""
+        if model == self.generation_service.model and (
+            voice_reasoning is None or voice_reasoning == current_reasoning
+        ):
             return self.generation_service
-        return GenerationService(
-            model=model,
-            temperature=self.generation_service.temperature,
-            max_tokens=self.generation_service.max_tokens,
-            system_prompt=self.generation_service.system_prompt,
-        )
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "temperature": self.generation_service.temperature,
+            "max_tokens": self.generation_service.max_tokens,
+            "system_prompt": self.generation_service.system_prompt,
+        }
+        if voice_reasoning is not None:
+            kwargs["reasoning_effort"] = voice_reasoning
+        return GenerationService(**kwargs)
 
     def _judge_service_for(
         self,
@@ -1271,6 +1373,9 @@ class ChatService:
         self,
         conversation_id: int,
         exclude_id: int,
+        *,
+        max_tokens: Optional[int] = None,
+        max_messages: Optional[int] = None,
     ) -> List[dict]:
         """Construye el historial reciente para el prompt del LLM.
 
@@ -1304,11 +1409,17 @@ class ChatService:
                 continue
             history.append((int(row["id"]), role, content))
 
+        budget_limit = (
+            settings.llm_history_max_tokens if max_tokens is None else max_tokens
+        )
+        message_limit = (
+            settings.llm_history_max_messages if max_messages is None else max_messages
+        )
         budget = 0
         selected: List[tuple[int, str, str]] = []
         for message_id, role, content in reversed(history):
             budget += count_tokens(content)
-            if budget > settings.llm_history_max_tokens or len(selected) >= settings.llm_history_max_messages:
+            if budget > budget_limit or len(selected) >= message_limit:
                 break
             selected.append((message_id, role, content))
         selected.reverse()

@@ -49,6 +49,16 @@ SYSTEM_PROMPT = (
     "consultar con Secretaría. Sé conciso, formal y claro."
 )
 
+# Versión compacta para voz: mismas reglas de dominio/formato con menos tokens
+# de prefill (impacta directamente en el TTFT del LLM).
+VOICE_SYSTEM_PROMPT = (
+    "Eres un asistente académico institucional. Responde en español, en prosa "
+    "natural apta para voz, sin Markdown ni referencias a documentos o páginas. "
+    "Usa solo el contexto institucional como verdad; el historial solo aclara "
+    "referencias y no es fuente. Si el contexto no alcanza, indica que no tienes "
+    "información suficiente y sugiere consultar con Secretaría."
+)
+
 
 # Instrucción adicional cuando la respuesta se leerá por voz: acota extensión
 # para reducir latencia de TTS y mejorar la escucha. El máximo de palabras se
@@ -100,12 +110,14 @@ class GenerationService:
                 settings.llm_provider_allow_fallbacks,
             )
         )
-        # None desactiva el esfuerzo de razonamiento; el string se pasa tal cual.
+        # None usa el default de settings; "" desactiva el razonamiento (útil
+        # para modelos no-reasoning en voz).
         resolved_reasoning = (
             reasoning_effort
             if reasoning_effort is not None
             else (settings.llm_reasoning_effort or None)
         )
+        self.reasoning_effort = resolved_reasoning or ""
         self.client = client or OpenRouterLLMClient(
             api_key=settings.openrouter_api_key or "",
             model=resolved_model,
@@ -121,6 +133,10 @@ class GenerationService:
         )
         self.max_tokens = max_tokens or settings.llm_max_tokens
         self.system_prompt = system_prompt or SYSTEM_PROMPT
+        self._custom_system_prompt = system_prompt is not None
+        self.voice_system_prompt = (
+            system_prompt if self._custom_system_prompt else VOICE_SYSTEM_PROMPT
+        )
 
     def generate(
         self,
@@ -159,11 +175,25 @@ class GenerationService:
                 ok=False,
                 error="no context provided",
             )
-        context = self._build_context(chunks)
-        system_prompt = self.system_prompt
         if voice_mode:
+            max_chunk_chars = int(
+                getattr(settings, "llm_voice_max_chunk_chars", 700) or 0
+            )
+            context = self._build_context(
+                chunks, max_chunk_chars=max_chunk_chars if max_chunk_chars > 0 else None
+            )
+            use_compact = bool(
+                getattr(settings, "llm_voice_compact_prompt", True)
+                or self._custom_system_prompt
+            )
+            base_system_prompt = (
+                self.voice_system_prompt if use_compact else self.system_prompt
+            )
             max_words = max(10, int(getattr(settings, "llm_voice_max_words", 40) or 40))
-            system_prompt = f"{system_prompt}{voice_brevity_instruction(max_words)}"
+            system_prompt = f"{base_system_prompt}{voice_brevity_instruction(max_words)}"
+        else:
+            context = self._build_context(chunks)
+            system_prompt = self.system_prompt
         # Orden del prompt: system → historial previo → contexto RAG + pregunta actual.
         messages: List[dict] = [{"role": "system", "content": system_prompt}]
         if history:
@@ -222,15 +252,25 @@ class GenerationService:
             ok=True,
         )
 
-    def _build_context(self, chunks: List[RetrievedChunk]) -> str:
+    def _build_context(
+        self,
+        chunks: List[RetrievedChunk],
+        *,
+        max_chunk_chars: Optional[int] = None,
+    ) -> str:
         """Formatea los chunks como bloques numerados con título y página.
 
         El etiquetado `[Fuente N: ...]` permite al modelo citar evidencia durante
         el razonamiento; el system prompt le indica no exponer estas etiquetas en
-        la respuesta final.
+        la respuesta final. `max_chunk_chars` trunca cada texto (usado en voz
+        para reducir prefill).
         """
-        blocks = [
-            f"[Fuente {i + 1}: {chunk.document_title} | página {chunk.page_number}]\n{chunk.chunk_text}"
-            for i, chunk in enumerate(chunks)
-        ]
+        blocks = []
+        for i, chunk in enumerate(chunks):
+            text = chunk.chunk_text
+            if max_chunk_chars is not None and len(text) > max_chunk_chars:
+                text = text[:max_chunk_chars]
+            blocks.append(
+                f"[Fuente {i + 1}: {chunk.document_title} | página {chunk.page_number}]\n{text}"
+            )
         return "\n\n".join(blocks)

@@ -35,6 +35,7 @@ from app.schemas.common import PaginatedResponse, PaginationMeta
 from app.schemas.common import AuditLogOut, UserOut
 from app.schemas.system import MetricsOut
 from app.utils.csv_export import csv_response, metrics_to_csv, to_csv
+from app.repositories.institutions_repository import InstitutionCodeConflictError
 from app.services.platform_service import PlatformService
 
 router = APIRouter()
@@ -136,7 +137,10 @@ def create_institution(
 
     Efecto secundario: auditoría `PLATFORM_INSTITUTION_CREATE`.
     """
-    row = service.create_institution(**payload.model_dump())
+    try:
+        row = service.create_institution(**payload.model_dump())
+    except InstitutionCodeConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     _log_platform_action("PLATFORM_INSTITUTION_CREATE", auth, f"institucion_id={row.get('id')} nombre={row.get('nombre')}")
     return _institution_out(row)
 
@@ -152,7 +156,11 @@ def update_institution(
 
     Guard: platform admin. 404 si no existe. Auditoría `PLATFORM_INSTITUTION_UPDATE`.
     """
-    row = service.update_institution(institucion_id, **payload.model_dump())
+    # exclude_unset: un campo omitido no se toca; `null` explícito limpia el campo.
+    try:
+        row = service.update_institution(institucion_id, **payload.model_dump(exclude_unset=True))
+    except InstitutionCodeConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Institution not found")
     _log_platform_action("PLATFORM_INSTITUTION_UPDATE", auth, f"institucion_id={institucion_id}")

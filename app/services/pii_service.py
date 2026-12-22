@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -179,11 +180,31 @@ def _analyze_local_formats(text: str) -> List[dict]:
     return detections
 
 
+def _normalize_with_offsets(text: str) -> tuple[str, List[int]]:
+    """Normaliza `text` a minúsculas sin diacríticos y mapea cada índice al original.
+
+    Devuelve `(texto_normalizado, index_map)` donde `index_map[i]` es el índice
+    del carácter original que produjo el carácter normalizado `i`. Permite
+    buscar de forma case/acento-insensible y recuperar los offsets originales.
+    """
+    normalized_chars: List[str] = []
+    index_map: List[int] = []
+    for index, char in enumerate(text):
+        decomposed = unicodedata.normalize("NFKD", char)
+        base = "".join(c for c in decomposed if not unicodedata.combining(c)).lower()
+        for out_char in base:
+            normalized_chars.append(out_char)
+            index_map.append(index)
+    return "".join(normalized_chars), index_map
+
+
 def _analyze_self_pii(text: str, user_profile: Optional[dict]) -> List[dict]:
     """Detecta apariciones literales del email/nombre del propio usuario.
 
-    Email con flag case-insensitive; nombre completo como substring exacto.
-    Se marca como `EMAIL_ADDRESS` o `PERSON` respectivamente.
+    Email con flag case-insensitive. El nombre completo se detecta de forma
+    insensible a mayúsculas/tildes y respetando límites de palabra; solo se
+    considera dato sensible si el perfil tiene al menos dos palabras (un nombre
+    de pila suelto no se anonimiza). Se marca como `EMAIL_ADDRESS` o `PERSON`.
     """
     detections: List[dict] = []
     if not user_profile:
@@ -196,20 +217,32 @@ def _analyze_self_pii(text: str, user_profile: Optional[dict]) -> List[dict]:
                 {"start": match.start(), "end": match.end(), "pii_type": "EMAIL_ADDRESS"}
             )
     if full_name:
-        for match in re.finditer(re.escape(full_name), text):
-            detections.append({"start": match.start(), "end": match.end(), "pii_type": "PERSON"})
+        normalized_name, _ = _normalize_with_offsets(full_name.strip())
+        normalized_name = normalized_name.strip()
+        # Un solo nombre (sin apellido) no se considera dato sensible.
+        if len(normalized_name.split()) >= 2:
+            normalized_text, index_map = _normalize_with_offsets(text)
+            pattern = re.compile(
+                r"(?<!\w)" + re.escape(normalized_name) + r"(?!\w)"
+            )
+            for match in pattern.finditer(normalized_text):
+                start = index_map[match.start()]
+                end = index_map[match.end() - 1] + 1
+                detections.append({"start": start, "end": end, "pii_type": "PERSON"})
     return detections
 
 
 def _merge_detections(detections: List[dict]) -> List[dict]:
-    """Elimina spans solapados conservando el primero (orden de aparición)."""
+    """Elimina spans solapados conservando el más largo (y el primero en empate)."""
     ordered = sorted(detections, key=lambda d: (d["start"], -(d["end"] - d["start"])))
     merged: List[dict] = []
-    last_end = -1
     for detection in ordered:
-        if detection["start"] >= last_end:
-            merged.append(detection)
-            last_end = detection["end"]
+        if merged and detection["start"] < merged[-1]["end"]:
+            previous = merged[-1]
+            if (detection["end"] - detection["start"]) > (previous["end"] - previous["start"]):
+                merged[-1] = detection
+            continue
+        merged.append(detection)
     return merged
 
 

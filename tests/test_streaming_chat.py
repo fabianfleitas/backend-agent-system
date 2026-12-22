@@ -275,6 +275,7 @@ def test_chat_service_streaming_emits_deltas_and_persists_final(monkeypatch):
     assert result.response == "Hola mundo"
     assert deltas == ["Hola ", "mundo"]
     assert "".join(deltas) == result.response
+    assert result.timings_ms["generation_ttft"] >= 0.0
     assert audit.logs and audit.logs[0]["observaciones"].startswith("LLM: OpenRouter")
     assert len(md.rows) == 1
 

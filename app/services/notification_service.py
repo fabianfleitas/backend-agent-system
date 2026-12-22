@@ -2,7 +2,8 @@
 
 Responsabilidades:
 - Resolver configuración SMTP con precedencia institucional > global
-  (`_get_smtp_config`) y permitir su actualización por un admin institucional.
+  (`_get_smtp_config`); un admin institucional actualiza la de su institución
+  y el platform admin actualiza la configuración global (`institucion_id` NULL).
 - Renderizar plantillas de correo sustituyendo placeholders `{{ variable }}`.
 - Enviar correos registrando cada notificación en Supabase con estados
   PENDING -> SENT/FAILED y soporte de idempotencia por `clave_idempotencia`.
@@ -61,15 +62,15 @@ class NotificationService:
         return self._get_smtp_config(self._institution_id(auth))
 
     def update_smtp_config(self, auth: AuthContext, payload) -> dict:
-        """Crea/actualiza la configuración SMTP de la institución del actor.
+        """Crea/actualiza la configuración SMTP que corresponde al actor.
 
-        Lanza `PermissionError` si el actor no tiene membresía institucional
-        (p. ej. platform admin), ya que SMTP se configura por institución.
-        Efecto secundario: upsert en `smtp_config`. Retorna la config guardada.
+        Un admin institucional escribe la configuración de su institución; el
+        platform admin (sin institución) escribe la configuración global
+        (`institucion_id` NULL), usada como fallback por las instituciones que
+        no tienen SMTP propio. Efecto secundario: upsert en `smtp_config`.
+        Retorna la config guardada.
         """
         inst = self._institution_id(auth)
-        if inst is None:
-            raise PermissionError("Institution membership required to configure SMTP")
         password = getattr(payload, "password", None)
         return self.smtp_repo.upsert(
             inst,
@@ -113,8 +114,9 @@ class NotificationService:
         """Envía un correo vía smtplib usando la config SMTP indicada.
 
         Soporta cifrado SSL (implicito) o STARTTLS/TLS; hace login solo si hay
-        usuario y password. Cierra la conexión en `finally`. Propaga excepciones
-        de red/autenticación al caller (`_send_email` las captura).
+        usuario y password. Cierra la conexión en `finally` sin enmascarar el
+        error original. Propaga excepciones de red/autenticación al caller
+        (`_send_email` las captura).
         """
         password = self._resolve_password(config)
         servidor = config["servidor"]
@@ -136,15 +138,21 @@ class NotificationService:
             server = smtplib.SMTP_SSL(servidor, puerto, timeout=timeout)
         else:
             server = smtplib.SMTP(servidor, puerto, timeout=timeout)
+        try:
             if cifrado in ("STARTTLS", "TLS"):
                 server.starttls()
-        try:
             usuario = config.get("usuario")
             if usuario and password:
                 server.login(usuario, password)
             server.send_message(msg)
         finally:
-            server.quit()
+            # Si el servidor ya cortó la conexión (p. ej. tras rechazar el login),
+            # quit() lanza SMTPServerDisconnected("please run connect() first") y
+            # taparía el error real de autenticación/red.
+            try:
+                server.quit()
+            except Exception:  # noqa: BLE001
+                server.close()
 
     def send_email(
         self,

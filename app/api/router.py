@@ -18,6 +18,7 @@ from app.api.admin.routes import router as admin_router
 from app.api.admin.categories_routes import router as categories_router
 from app.api.admin.notifications_routes import router as notifications_router
 from app.api.admin.email_templates_routes import router as email_templates_router
+from app.api.admin.institution_routes import router as institution_router
 from app.api.billing.routes import router as billing_router
 from app.api.platform.routes import router as platform_router
 from app.api.public.routes import router as public_router
@@ -34,5 +35,6 @@ router.include_router(admin_router, prefix="/admin", tags=["admin"])
 router.include_router(categories_router, prefix="/admin", tags=["categories"])
 router.include_router(notifications_router, prefix="/admin", tags=["notifications"])
 router.include_router(email_templates_router, prefix="/admin", tags=["email_templates"])
+router.include_router(institution_router, prefix="/admin", tags=["institution"])
 router.include_router(billing_router, prefix="/billing", tags=["billing"])
 router.include_router(platform_router, prefix="/platform", tags=["platform"])

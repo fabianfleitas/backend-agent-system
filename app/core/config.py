@@ -61,7 +61,8 @@ class Settings(BaseSettings):
     # (app_users + membresía + platform admin). El JWT se sigue validando en
     # Supabase Auth en cada request; este caché evita 3 consultas REST por
     # request. <= 0 desactiva el caché. Bajas/roles tardan hasta este TTL.
-    auth_context_cache_ttl_seconds: float = 30.0
+    # 90 s cubre sesiones de voz con pausas entre audios (~30 s) sin repetir las 3 queries.
+    auth_context_cache_ttl_seconds: float = 90.0
 
     # CORS (el navegador puede leer Server-Timing para diagnosticar latencia).
     cors_allow_origins: str = "*"
@@ -95,6 +96,12 @@ class Settings(BaseSettings):
     openrouter_api_key: Optional[str] = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     llm_model: str = "openai/gpt-oss-20b"
+    # Modelo específico para respuestas de voz (vacío = usa llm_model). Permite
+    # usar un modelo con streaming incremental real sin cambiar el chat de texto.
+    llm_voice_model: str = ""
+    # Esfuerzo de razonamiento para el modelo de voz ("" = deshabilitado).
+    # Solo se aplica cuando llm_voice_model está definido.
+    llm_voice_reasoning_effort: str = ""
     llm_enabled: bool = False
     llm_temperature: float = 0.2
     llm_max_tokens: int = 384
@@ -103,6 +110,13 @@ class Settings(BaseSettings):
     llm_voice_max_tokens: int = 160
     # Palabras maximas pedidas al LLM en modo voz (instruccion de brevedad).
     llm_voice_max_words: int = 40
+    # Prefill acotado para voz: menos tokens de contexto/historial reducen el
+    # TTFT del LLM (el prompt de texto sigue con los valores generales).
+    llm_voice_compact_prompt: bool = True
+    llm_voice_max_context_chunks: int = 2
+    llm_voice_max_chunk_chars: int = 700
+    llm_voice_history_max_tokens: int = 300
+    llm_voice_history_max_messages: int = 2
     llm_request_timeout: float = 20.0
     llm_max_retries: int = 1
     # Enrutamiento opcional de OpenRouter para generación (coma-separado).
@@ -157,6 +171,14 @@ class Settings(BaseSettings):
     tts_max_input_chars: int = 4000
     tts_request_timeout: float = 4.5
     tts_max_retries: int = 1
+    # Si True, `/voice/stream` intenta SSE de TTS (modelos que lo soportan,
+    # p. ej. elevenlabs/eleven-flash-v2.5) con fallback a síntesis normal.
+    tts_stream_enabled: bool = False
+    # Fase 2: arranca TTS con la primera oración mientras el LLM sigue
+    # generando; el resto se sintetiza en paralelo. Requiere tts_stream_enabled.
+    tts_sentence_streaming_enabled: bool = False
+    tts_first_sentence_min_chars: int = 30
+    tts_segment_max_chars: int = 350
 
     # Embeddings OpenAI directos (no vía OpenRouter) para indexación RAG.
     embedding_model: str = "text-embedding-3-small"
@@ -166,6 +188,10 @@ class Settings(BaseSettings):
     embedding_max_tokens_per_chunk: int = 8191
     embedding_request_timeout: float = 12.0
     embedding_max_retries: int = 1
+    # Caché LRU por proceso de vectores de consulta (clave hash; nunca texto).
+    embedding_query_cache_enabled: bool = True
+    embedding_query_cache_max_entries: int = 500
+    embedding_query_cache_ttl_seconds: float = 86400.0
 
     # Tamaño de lote al insertar chunks/embeddings en Supabase.
     indexing_insert_batch_size: int = 100
@@ -177,6 +203,11 @@ class Settings(BaseSettings):
     rate_limit_rules: str = "/api/chat/query:20:60,/api/chat/voice:10:60,/api/chat/feedback:30:60,/api/admin/documents:30:60,/api/admin/reindex:10:60,/api/admin/stripe:10:60,/api/public/solicitudes-acceso:5:60"
 
     smtp_password: Optional[str] = None
+
+    # Casilla de plataforma que recibe los avisos de solicitudes de acceso y una
+    # copia de las notificaciones de pagos (Stripe). Si está vacía se usa
+    # `SOLICITUDES_EMAIL` como fallback.
+    platform_notifications_email: Optional[str] = None
 
     # Casilla de plataforma que recibe el aviso de cada solicitud de acceso.
     solicitudes_email: Optional[str] = None

@@ -187,6 +187,11 @@ class UserOut(BaseModel):
     tipo_miembro: Optional[str] = None
     is_platform_admin: bool = False
     nombre_institucion: Optional[str] = None
+    # Estado de la suscripción de la institución del usuario. Lo usa el
+    # admin-dashboard para mostrar la pantalla de renovación cuando está vencida;
+    # no restringe el acceso del estudiante al módulo alumno.
+    suscripcion_estado: Optional[str] = None
+    suscripcion_vigente: bool = False
     created_at: datetime
     updated_at: datetime
 

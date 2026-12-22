@@ -18,12 +18,15 @@ Invariantes:
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 import re
 from typing import Optional
 
 from app.core.security import AuthContext
 from app.repositories.users_repository import UsersRepository
 from app.schemas.common import UserOut, UserRole
+
+logger = logging.getLogger(__name__)
 
 
 class UsersService:
@@ -69,6 +72,20 @@ class UsersService:
         from app.repositories.institutions_repository import InstitutionsRepository
         inst_repo = InstitutionsRepository()
         membership = inst_repo.get_active_membership(auth.external_auth_id)
+        suscripcion_estado: Optional[str] = None
+        suscripcion_vigente = False
+        if membership and membership.get("institucion_id") is not None:
+            try:
+                from app.services.subscription_access import get_institution_subscription_access
+
+                suscripcion_estado, suscripcion_vigente = get_institution_subscription_access(
+                    membership["institucion_id"]
+                )
+            except Exception:  # noqa: BLE001 - /me no debe fallar por la suscripción
+                logger.warning(
+                    "No se pudo resolver la suscripción de la institución %s",
+                    membership.get("institucion_id"),
+                )
         return UserOut(
             external_auth_id=user["external_auth_id"],
             email=user.get("email"),
@@ -77,7 +94,10 @@ class UsersService:
             role=_role_out(user.get("role")),
             institucion_id=membership.get("institucion_id") if membership else None,
             tipo_miembro=membership.get("tipo_miembro") if membership else None,
+            nombre_institucion=membership.get("nombre_institucion") if membership else None,
             is_platform_admin=inst_repo.is_platform_admin(auth.external_auth_id),
+            suscripcion_estado=suscripcion_estado,
+            suscripcion_vigente=suscripcion_vigente,
             created_at=_parse_datetime(user["created_at"]),
             updated_at=_parse_datetime(user.get("updated_at") or user["created_at"]),
         )

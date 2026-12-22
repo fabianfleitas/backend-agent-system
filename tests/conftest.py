@@ -50,3 +50,12 @@ def _config_get_bool_returns_default(monkeypatch):
         "get_bool",
         lambda self, clave, institucion_id=None, default=False: default,
     )
+
+
+@pytest.fixture(autouse=True)
+def _clear_embedding_query_cache():
+    from app.services.embedding_service import clear_query_embedding_cache
+
+    clear_query_embedding_cache()
+    yield
+    clear_query_embedding_cache()

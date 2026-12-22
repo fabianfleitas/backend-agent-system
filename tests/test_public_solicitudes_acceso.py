@@ -247,6 +247,7 @@ def test_servicio_detecta_honeypot(monkeypatch):
 
 
 def test_servicio_persiste_y_avisa(monkeypatch):
+    monkeypatch.setattr(settings, "platform_notifications_email", "")
     monkeypatch.setattr(settings, "solicitudes_email", "equipo@voxia.py")
     repo, notifier = FakeRepo(), FakeNotifier()
     svc = SolicitudAccesoService(repo=repo, notifier=notifier)
@@ -261,7 +262,19 @@ def test_servicio_persiste_y_avisa(monkeypatch):
     assert notifier.calls[0][1]["destinatario"] == "equipo@voxia.py"
 
 
+def test_servicio_prioriza_casilla_plataforma(monkeypatch):
+    monkeypatch.setattr(settings, "platform_notifications_email", "plataforma@voxia.py")
+    monkeypatch.setattr(settings, "solicitudes_email", "equipo@voxia.py")
+    repo, notifier = FakeRepo(), FakeNotifier()
+    svc = SolicitudAccesoService(repo=repo, notifier=notifier)
+
+    svc.crear(_payload())
+
+    assert notifier.calls[0][1]["destinatario"] == "plataforma@voxia.py"
+
+
 def test_servicio_sin_correo_configurado_no_avisa(monkeypatch):
+    monkeypatch.setattr(settings, "platform_notifications_email", "")
     monkeypatch.setattr(settings, "solicitudes_email", "")
     repo, notifier = FakeRepo(), FakeNotifier()
     svc = SolicitudAccesoService(repo=repo, notifier=notifier)
@@ -274,6 +287,7 @@ def test_servicio_sin_correo_configurado_no_avisa(monkeypatch):
 
 
 def test_aviso_falla_suave(monkeypatch):
+    monkeypatch.setattr(settings, "platform_notifications_email", "")
     monkeypatch.setattr(settings, "solicitudes_email", "equipo@voxia.py")
     repo, notifier = FakeRepo(), FakeNotifier(raises=True)
     svc = SolicitudAccesoService(repo=repo, notifier=notifier)

@@ -149,3 +149,77 @@ def test_no_rows_ok_without_error() -> None:
     assert result.error is None
     assert result.total == 0
     assert result.chunks == []
+
+def test_query_embedding_cache_hit_avoids_provider_call(monkeypatch) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "embedding_query_cache_enabled", True)
+    monkeypatch.setattr(settings, "embedding_query_cache_ttl_seconds", 3600.0)
+    service, repo, client = _make_service([_row(1, 0.9)])
+
+    first = service.retrieve("¿Requisitos de matrícula?", institucion_id=1)
+    second = service.retrieve("  ¿requisitos   de MATRÍCULA?  ", institucion_id=1)
+
+    assert first.ok and second.ok
+    assert first.timings_ms["embed_cache_hit"] == 0.0
+    assert second.timings_ms["embed_cache_hit"] == 1.0
+    assert len(client.calls) == 1
+    # El retrieval (RPC aislado por institución) se ejecuta igual en ambos.
+    assert len(repo.calls) == 2
+    assert all(call["institucion_id"] == 1 for call in repo.calls)
+
+    third = service.retrieve("Otra consulta distinta", institucion_id=1)
+    assert third.ok
+    assert third.timings_ms["embed_cache_hit"] == 0.0
+    assert len(client.calls) == 2
+
+
+def test_query_embedding_cache_ttl_expires(monkeypatch) -> None:
+    from app.core.config import settings
+    from app.services import embedding_service as embedding_module
+
+    monkeypatch.setattr(settings, "embedding_query_cache_enabled", True)
+    monkeypatch.setattr(settings, "embedding_query_cache_ttl_seconds", 10.0)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(embedding_module.time, "time", lambda: clock["now"])
+    service, _, client = _make_service([_row(1, 0.9)])
+
+    service.retrieve("consulta", institucion_id=1)
+    clock["now"] = 1005.0
+    hit = service.retrieve("consulta", institucion_id=1)
+    assert hit.timings_ms["embed_cache_hit"] == 1.0
+    clock["now"] = 1011.0
+    miss = service.retrieve("consulta", institucion_id=1)
+    assert miss.timings_ms["embed_cache_hit"] == 0.0
+    assert len(client.calls) == 2
+
+
+def test_query_embedding_failure_is_not_cached(monkeypatch) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "embedding_query_cache_enabled", True)
+    repo = FakeRetrievalRepository([_row(1, 0.9)])
+    client = FakeEmbeddingsClient(fail_with=RuntimeError("openai down"))
+    service = RetrievalService(
+        embedding_service=EmbeddingService(client=client, model="fake-model"),
+        retrieval_repository=repo,
+        match_count=5,
+        similarity_threshold=0.30,
+    )
+    failed = service.retrieve("consulta", institucion_id=1)
+    assert not failed.ok
+    client.fail_with = None
+    recovered = service.retrieve("consulta", institucion_id=1)
+    assert recovered.ok
+    assert recovered.timings_ms["embed_cache_hit"] == 0.0
+    assert len(client.calls) == 2
+
+
+def test_query_embedding_cache_disabled(monkeypatch) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "embedding_query_cache_enabled", False)
+    service, _, client = _make_service([_row(1, 0.9)])
+    service.retrieve("consulta", institucion_id=1)
+    service.retrieve("consulta", institucion_id=1)
+    assert len(client.calls) == 2

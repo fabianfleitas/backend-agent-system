@@ -117,6 +117,9 @@ class AdminService:
         if auth is not None and not auth.is_platform_admin:
             institution_id = auth.institucion_id
         users = self.users_repository.list_users(institucion_id=institution_id)
+        if institution_id is None:
+            # Listado global (platform admin): excluir cuentas dadas de baja (is_active=false).
+            users = [u for u in users if u.get("is_active") is not False]
         eids = [u["external_auth_id"] for u in users]
         memberships = self.users_repository.get_memberships_batch(eids) if hasattr(self.users_repository, "get_memberships_batch") else {}
         # Resolver nombres de institución para miembros

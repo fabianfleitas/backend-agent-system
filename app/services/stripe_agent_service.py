@@ -18,6 +18,8 @@ Invariantes:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Optional
 
 from app.core.config import settings
@@ -27,6 +29,24 @@ from app.integrations.stripe_client import get_stripe_client, get_stripe_runtime
 def _as_dict(obj: Any) -> dict[str, Any]:
     """Normaliza recursos de stripe-python (v15 devuelve objetos, no dicts)."""
     return obj.to_dict() if hasattr(obj, "to_dict") else dict(obj)
+
+
+def _json_safe(value: Any) -> Any:
+    """Convierte recursivamente tipos no serializables a JSON (Decimal, fechas).
+
+    `StripeObject.to_dict()` puede devolver `Decimal` (p. ej. `unit_amount_decimal`
+    de ítems de suscripción o facturas); PostgREST no puede serializar `Decimal`
+    y el webhook fallaba con 500 al registrar el evento en `stripe_eventos`.
+    """
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return value
 
 
 @dataclass(frozen=True)
@@ -247,6 +267,8 @@ class StripeAgentService:
         stripe = self.client()
         event = stripe.Webhook.construct_event(payload, signature_header, runtime.webhook_secret)
         event_dict = event.to_dict() if hasattr(event, "to_dict") else dict(event)
+        # Normaliza Decimal/fechas para que el payload sea JSON-serializable (stripe_eventos).
+        event_dict = _json_safe(event_dict)
         return StripeWebhookVerification(
             event_id=event_dict.get("id"),
             event_type=event_dict.get("type"),

@@ -7,10 +7,11 @@ admins de plataforma, planes, suscripciones, pagos y comprobantes).
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.common import DocumentOut, DocumentVersionOut
 
@@ -63,6 +64,67 @@ class InstitutionIn(BaseModel):
     direccion: Optional[str] = None
     email_contacto: Optional[str] = None
     telefono_contacto: Optional[str] = None
+
+# Validación local de correo (misma regla que el formulario público).
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+
+
+class InstitutionProfileIn(BaseModel):
+    """Payload de la institución propia (`PUT /api/admin/institution`).
+
+    Solo se actualizan los campos enviados; `null` (o cadena vacía) limpia un
+    campo opcional. `nombre` no puede quedar vacío ni ser null.
+    """
+
+    nombre: Optional[str] = Field(default=None, max_length=120)
+    codigo: Optional[str] = Field(default=None, max_length=20)
+    nombre_comercial: Optional[str] = Field(default=None, max_length=120)
+    email_contacto: Optional[str] = Field(default=None, max_length=200)
+    telefono_contacto: Optional[str] = Field(default=None, max_length=40)
+    direccion: Optional[str] = Field(default=None, max_length=200)
+    ciudad: Optional[str] = Field(default=None, max_length=80)
+    pais: Optional[str] = Field(default=None, max_length=80)
+
+    @field_validator("nombre")
+    @classmethod
+    def _nombre_valido(cls, valor: Optional[str]) -> str:
+        limpio = (valor or "").strip()
+        if not limpio:
+            raise ValueError("El nombre es obligatorio")
+        return limpio
+
+    @field_validator("codigo", "nombre_comercial", "email_contacto", "telefono_contacto", "direccion", "ciudad", "pais")
+    @classmethod
+    def _opcional_limpio(cls, valor: Optional[str]) -> Optional[str]:
+        if valor is None:
+            return None
+        limpio = valor.strip()
+        return limpio or None
+
+    @field_validator("email_contacto")
+    @classmethod
+    def _email_valido(cls, valor: Optional[str]) -> Optional[str]:
+        if valor is not None and not _EMAIL_RE.match(valor):
+            raise ValueError("Correo electrónico inválido")
+        return valor
+
+
+class InstitutionProfileOut(BaseModel):
+    """Institución propia tal como la expone `GET/PUT /api/admin/institution`."""
+
+    id: int
+    codigo: Optional[str] = None
+    nombre: str
+    nombre_comercial: Optional[str] = None
+    email_contacto: Optional[str] = None
+    telefono_contacto: Optional[str] = None
+    direccion: Optional[str] = None
+    ciudad: Optional[str] = None
+    pais: Optional[str] = None
+    activo: bool = True
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
 
 class MemberOut(BaseModel):
     """Miembro de una institución devuelto por los endpoints de membresías de plataforma."""

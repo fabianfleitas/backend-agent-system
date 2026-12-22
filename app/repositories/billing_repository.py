@@ -14,9 +14,44 @@ Reglas que no deben romperse:
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Optional, Any
 
 from app.core.supabase import get_supabase_client
+from app.services.stripe_money import from_stripe_amount
+
+
+def _stripe_ts_to_iso(value: Any) -> Optional[str]:
+    """Normaliza timestamps de Stripe (epoch en segundos o ISO) a ISO UTC."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
+    text = str(value).strip()
+    if text.isdigit():
+        return datetime.fromtimestamp(int(text), tz=timezone.utc).isoformat()
+    return text
+
+
+def _stripe_subscription_period(payload: dict) -> tuple[Any, Any]:
+    """Obtiene el período actual de una suscripción Stripe.
+
+    Las API versiones recientes (2025+) mueven `current_period_start/end` del
+    nivel superior a cada ítem (`items.data[0]`); se aceptan ambas formas.
+    """
+    items = payload.get("items")
+    if isinstance(items, dict):
+        data = items.get("data") or []
+    elif isinstance(items, list):
+        data = items
+    else:
+        data = []
+    first = data[0] if data and isinstance(data[0], dict) else {}
+    start = payload.get("current_period_start") or first.get("current_period_start")
+    end = payload.get("current_period_end") or first.get("current_period_end")
+    return start, end
 
 
 class BillingRepository:
@@ -372,12 +407,15 @@ class BillingRepository:
                 from datetime import datetime, timezone
                 return datetime.fromtimestamp(val, tz=timezone.utc).isoformat()
             return val
-        current_period_start = _ts_to_iso(payload.get("current_period_start"))
-        current_period_end = _ts_to_iso(payload.get("current_period_end"))
+        period_start_raw, period_end_raw = _stripe_subscription_period(payload)
+        current_period_start = _ts_to_iso(period_start_raw)
+        current_period_end = _ts_to_iso(period_end_raw)
         if current_period_start:
             update_payload["fecha_inicio"] = current_period_start
+            update_payload["periodo_actual_inicio"] = current_period_start
         if current_period_end:
             update_payload["fecha_vencimiento"] = current_period_end
+            update_payload["periodo_actual_fin"] = current_period_end
         if existing.data:
             resp = (
                 self.client.table("suscripciones")
@@ -406,25 +444,38 @@ class BillingRepository:
             "stripe_customer_id": stripe_customer_id,
             "auto_renovacion": not bool(payload.get("cancel_at_period_end", False)),
         }
-        current_period_start = _ts_to_iso(payload.get("current_period_start"))
-        current_period_end = _ts_to_iso(payload.get("current_period_end"))
+        period_start_raw, period_end_raw = _stripe_subscription_period(payload)
+        current_period_start = _ts_to_iso(period_start_raw)
+        current_period_end = _ts_to_iso(period_end_raw)
         if current_period_start:
             insert_payload["fecha_inicio"] = current_period_start
+            insert_payload["periodo_actual_inicio"] = current_period_start
         if current_period_end:
             insert_payload["fecha_vencimiento"] = current_period_end
+            insert_payload["periodo_actual_fin"] = current_period_end
         resp = self.client.table("suscripciones").insert(insert_payload).execute()
         return resp.data[0]
 
     def upsert_stripe_invoice_snapshot(self, *, payload: dict) -> dict:
         """Sincroniza un pago local a partir de una factura de Stripe.
 
-        Si ya existe un pago con el mismo `payment_intent`, actualiza estado y
-        charge. Si no, inserta un pago nuevo convirtiendo centavos a unidades y
-        moneda a mayúsculas. Retorna la fila resultante.
+        - Si existe un pago con el mismo `payment_intent`, actualiza estado y charge.
+        - Las API versiones recientes pueden no incluir `payment_intent` en la
+          factura: en ese caso se empareja con el pago creado por
+          `checkout.session.completed` (mismo importe/moneda, sin `stripe_invoice_id`)
+          y se le asigna la factura.
+        - Si no hay pago previo, inserta uno nuevo resolviendo la institución por
+          metadata de la factura/suscripción o por `stripe_customer_id`.
+        Convierte el importe desde unidades mínimas de Stripe según la moneda
+        (PYG es cero-decimal) y normaliza `fecha_pago` a ISO UTC. Retorna la fila.
         """
         stripe_payment_intent_id = payload.get("payment_intent")
         stripe_customer_id = payload.get("customer")
         checkout_session_id = payload.get("checkout_session")
+        currency = (payload.get("currency") or "usd").upper()
+        importe = from_stripe_amount(payload.get("amount_paid") or 0, currency)
+        estado = self._map_receipt_state(payload.get("status"))
+        fecha_pago = _stripe_ts_to_iso((payload.get("status_transitions") or {}).get("paid_at"))
         existing = None
         if stripe_payment_intent_id:
             existing = (
@@ -438,26 +489,72 @@ class BillingRepository:
             resp = (
                 self.client.table("pagos")
                 .update({
-                    "estado": self._map_receipt_state(payload.get("status")),
+                    "estado": estado,
                     "stripe_charge_id": payload.get("charge"),
                 })
                 .eq("stripe_payment_intent_id", stripe_payment_intent_id)
                 .execute()
             )
             return resp.data[0]
+
+        # Resolver institución/suscripción local (metadata de factura o de la suscripción padre).
+        parent = payload.get("parent") or {}
+        sub_details = parent.get("subscription_details") or {}
+        metadata = payload.get("metadata") or {}
+        sub_metadata = sub_details.get("metadata") or {}
+        institucion_id = metadata.get("institucion_id") or sub_metadata.get("institucion_id")
+        suscripcion_id = None
+        stripe_subscription_id = sub_details.get("subscription") or payload.get("subscription")
+        if stripe_subscription_id:
+            local_sub = self.get_subscription_by_stripe_id(stripe_subscription_id)
+            if local_sub:
+                suscripcion_id = local_sub.get("id")
+                institucion_id = institucion_id or local_sub.get("institucion_id")
+        if not institucion_id and stripe_customer_id:
+            inst = (
+                self.client.table("instituciones")
+                .select("id")
+                .eq("stripe_customer_id", stripe_customer_id)
+                .limit(1)
+                .execute()
+            )
+            if inst.data:
+                institucion_id = inst.data[0]["id"]
+
+        # Emparejar con el pago COMPLETED creado por checkout.session.completed (sin factura aún).
+        match_query = (
+            self.client.table("pagos")
+            .select("*")
+            .is_("stripe_invoice_id", "null")
+            .eq("estado", "COMPLETED")
+            .is_("stripe_payment_intent_id", "null")
+        )
+        if institucion_id:
+            match_query = match_query.eq("institucion_id", institucion_id)
+        candidates = (match_query.order("id", desc=True).limit(10).execute()).data or []
+        for candidate in candidates:
+            same_amount = abs(float(candidate.get("importe") or 0) - float(importe)) < 0.01
+            same_currency = str(candidate.get("moneda") or "").upper() == currency
+            if same_amount and same_currency:
+                update_fields = {"stripe_invoice_id": payload.get("id")}
+                if fecha_pago:
+                    update_fields["fecha_pago"] = fecha_pago
+                resp = self.client.table("pagos").update(update_fields).eq("id", candidate["id"]).execute()
+                return resp.data[0]
+
         resp = self.client.table("pagos").insert({
-            "institucion_id": payload.get("metadata", {}).get("institucion_id"),
-            "suscripcion_id": payload.get("metadata", {}).get("suscripcion_id"),
-            # Stripe maneja importes en centavos; se persisten en unidades.
-            "importe": (payload.get("amount_paid") or 0) / 100,
-            "moneda": (payload.get("currency") or "usd").upper(),
-            "estado": self._map_receipt_state(payload.get("status")),
+            "institucion_id": institucion_id,
+            "suscripcion_id": suscripcion_id,
+            "importe": importe,
+            "moneda": currency,
+            "estado": estado,
             "proveedor": "stripe",
             "stripe_payment_intent_id": stripe_payment_intent_id,
             "stripe_checkout_session_id": checkout_session_id,
             "stripe_charge_id": payload.get("charge"),
+            "stripe_invoice_id": payload.get("id"),
             "descripcion": payload.get("description"),
-            "fecha_pago": payload.get("status_transitions", {}).get("paid_at"),
+            "fecha_pago": fecha_pago,
         }).execute()
         return resp.data[0]
 
@@ -471,7 +568,7 @@ class BillingRepository:
             "institucion_id": payload.get("metadata", {}).get("institucion_id"),
             "suscripcion_id": payload.get("metadata", {}).get("suscripcion_id"),
             # Centavos de Stripe -> unidades.
-            "importe": (payload.get("amount_total") or 0) / 100,
+            "importe": from_stripe_amount(payload.get("amount_total") or 0, payload.get("currency") or "usd"),
             "moneda": (payload.get("currency") or "usd").upper(),
             "estado": "PENDING",
             "proveedor": "stripe",

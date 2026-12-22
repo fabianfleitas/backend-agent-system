@@ -159,6 +159,63 @@ def test_local_formats_detecta_correo_electronico() -> None:
         assert detections[0]["end"] - detections[0]["start"] == len(value)
 
 
+def test_self_pii_nombre_completo_en_minusculas_y_sin_tildes() -> None:
+    from app.services.pii_service import _analyze_self_pii
+
+    profile = {"full_name": "Juan Pérez", "email": "juan@inst.edu"}
+    for text in (
+        "soy juan pérez y consulto",
+        "soy juan perez y consulto",
+        "soy JUAN PEREZ y consulto",
+        "soy JuAn PéReZ y consulto",
+    ):
+        detections = [d for d in _analyze_self_pii(text, profile) if d["pii_type"] == "PERSON"]
+        assert len(detections) == 1, text
+        start, end = detections[0]["start"], detections[0]["end"]
+        assert text[start:end].lower().startswith("juan")
+        assert len(text[start:end]) == len("juan pérez") or len(text[start:end]) == len("juan perez")
+
+
+def test_self_pii_no_anonimiza_nombre_suelto_ni_subcadenas() -> None:
+    from app.services.pii_service import _analyze_self_pii
+
+    profile = {"full_name": "Juan Pérez", "email": "juan@inst.edu"}
+    assert _analyze_self_pii("soy juan y consulto", profile) == []
+    assert _analyze_self_pii("soy juan pérezx y consulto", profile) == []
+    assert _analyze_self_pii("soy xjuan pérez y consulto", profile) == []
+    # Perfil de una sola palabra (placeholder) no se anonimiza.
+    assert _analyze_self_pii("soy admin y consulto", {"full_name": "Admin"}) == []
+
+
+def test_self_pii_email_en_minusculas_sigue_detectandose() -> None:
+    from app.services.pii_service import _analyze_self_pii
+
+    profile = {"full_name": "Juan Pérez", "email": "Juan@Inst.edu"}
+    detections = [d for d in _analyze_self_pii("correo juan@inst.edu", profile) if d["pii_type"] == "EMAIL_ADDRESS"]
+    assert len(detections) == 1
+
+
+def test_anonymize_nombre_completo_en_minusculas_genera_token_y_restaura() -> None:
+    service = _service(FakeDetector(available=True))
+    result = service.anonymize(
+        "Hola, soy juan perez y necesito info.",
+        user_profile={"full_name": "Juan Pérez", "email": "juan@inst.edu"},
+    )
+    assert result.text == "Hola, soy [PII_PERSON_1] y necesito info."
+    assert result.mappings[0]["original_value"] == "juan perez"
+    assert PiiService.restore(result.text, result.mappings) == "Hola, soy juan perez y necesito info."
+
+
+def test_merge_detections_conserva_el_span_mas_largo_en_solape() -> None:
+    detections = [
+        _detec("Juan Pérez", "PERSON", 0, 10),
+        _detec("Pérez Gómez", "PERSON", 5, 16),
+    ]
+    merged = _merge_detections(detections)
+    assert len(merged) == 1
+    assert merged[0]["start"] == 5 and merged[0]["end"] == 16
+
+
 def test_restore_reemplaza_tokens_por_valores_originales() -> None:
     mappings = [
         {"token": "[PII_NUMERO_CEDULA_1]", "pii_type": "NUMERO_CEDULA", "original_value": "12345678"},

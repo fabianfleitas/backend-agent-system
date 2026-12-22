@@ -15,9 +15,25 @@ Reglas que no deben romperse:
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from app.core.supabase import get_supabase_client
+
+# Centinela para distinguir "campo no enviado" de `None` (limpiar el campo).
+_UNSET: Any = object()
+
+
+class InstitutionCodeConflictError(ValueError):
+    """El `codigo` de institución ya está en uso (restricción UNIQUE)."""
+
+
+def _is_unique_violation(exc: Exception) -> bool:
+    """True si la excepción de Supabase/PostgREST corresponde a un UNIQUE violado."""
+    code = getattr(exc, "code", None)
+    if code == "23505":
+        return True
+    return "duplicate key" in str(exc).lower()
 
 
 class InstitutionsRepository:
@@ -75,24 +91,59 @@ class InstitutionsRepository:
             payload["email_contacto"] = email_contacto
         if telefono_contacto is not None:
             payload["telefono_contacto"] = telefono_contacto
-        resp = self.client.table("instituciones").insert(payload).execute()
+        try:
+            resp = self.client.table("instituciones").insert(payload).execute()
+        except Exception as exc:  # noqa: BLE001
+            if _is_unique_violation(exc):
+                raise InstitutionCodeConflictError("Ya existe una institución con ese código") from exc
+            raise
         return resp.data[0]
 
-    def update_institucion(self, institucion_id: int, **campos) -> Optional[dict]:
-        """Actualiza columnas no nulas de una institución.
+    def update_institucion(
+        self,
+        institucion_id: int,
+        *,
+        nombre: Any = _UNSET,
+        codigo: Any = _UNSET,
+        nombre_comercial: Any = _UNSET,
+        ciudad: Any = _UNSET,
+        pais: Any = _UNSET,
+        direccion: Any = _UNSET,
+        email_contacto: Any = _UNSET,
+        telefono_contacto: Any = _UNSET,
+    ) -> Optional[dict]:
+        """Actualiza solo los campos enviados de una institución.
 
-        Si no hay cambios retorna la institución actual sin escribir. Devuelve
-        la fila actualizada o `None`.
+        Un campo omitido (centinela `_UNSET`) no se toca; `None` explícito limpia
+        la columna (para campos opcionales). Lanza `InstitutionCodeConflictError`
+        si el `codigo` ya existe. Si no hay cambios retorna la fila actual sin
+        escribir; devuelve la fila actualizada o `None` si no existe.
         """
-        payload = {k: v for k, v in campos.items() if v is not None}
+        campos = {
+            "nombre": nombre,
+            "codigo": codigo,
+            "nombre_comercial": nombre_comercial,
+            "ciudad": ciudad,
+            "pais": pais,
+            "direccion": direccion,
+            "email_contacto": email_contacto,
+            "telefono_contacto": telefono_contacto,
+        }
+        payload = {k: v for k, v in campos.items() if v is not _UNSET}
         if not payload:
             return self.get_institucion(institucion_id)
-        resp = (
-            self.client.table("instituciones")
-            .update(payload)
-            .eq("id", institucion_id)
-            .execute()
-        )
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            resp = (
+                self.client.table("instituciones")
+                .update(payload)
+                .eq("id", institucion_id)
+                .execute()
+            )
+        except Exception as exc:  # noqa: BLE001
+            if _is_unique_violation(exc):
+                raise InstitutionCodeConflictError("Ya existe una institución con ese código") from exc
+            raise
         return resp.data[0] if resp.data else None
 
     def deactivate_institucion(self, institucion_id: int) -> Optional[dict]:

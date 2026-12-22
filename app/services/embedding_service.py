@@ -16,10 +16,13 @@ Invariantes:
 """
 from __future__ import annotations
 
+import hashlib
 import logging
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from app.core.config import settings
 from app.integrations.embeddings_client import (
@@ -29,6 +32,60 @@ from app.integrations.embeddings_client import (
 from app.services.chunking_service import Chunk
 
 logger = logging.getLogger(__name__)
+
+# Caché LRU por proceso de vectores de consulta. Solo guarda hash de la clave y
+# el vector (nunca el texto crudo). Compartida entre requests aunque cada uno
+# cree su propio EmbeddingService.
+_query_cache: "OrderedDict[str, Tuple[float, Tuple[float, ...]]]" = OrderedDict()
+_query_cache_lock = threading.Lock()
+
+
+def clear_query_embedding_cache() -> None:
+    """Limpia la caché de embeddings de consulta (tests/administración)."""
+    with _query_cache_lock:
+        _query_cache.clear()
+
+
+def _normalize_query(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def _query_cache_key(model: str, dimensions: int, text: str) -> str:
+    payload = f"{model}\x00{dimensions}\x00{_normalize_query(text)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _get_cached_query(key: str) -> Optional[List[float]]:
+    if not bool(getattr(settings, "embedding_query_cache_enabled", False)):
+        return None
+    ttl = float(getattr(settings, "embedding_query_cache_ttl_seconds", 0.0) or 0.0)
+    if ttl <= 0:
+        return None
+    now = time.time()
+    with _query_cache_lock:
+        entry = _query_cache.get(key)
+        if entry is None:
+            return None
+        cached_at, vector = entry
+        if now - cached_at > ttl:
+            _query_cache.pop(key, None)
+            return None
+        _query_cache.move_to_end(key)
+        return list(vector)
+
+
+def _store_cached_query(key: str, vector: List[float]) -> None:
+    if not bool(getattr(settings, "embedding_query_cache_enabled", False)):
+        return
+    ttl = float(getattr(settings, "embedding_query_cache_ttl_seconds", 0.0) or 0.0)
+    max_entries = int(getattr(settings, "embedding_query_cache_max_entries", 0) or 0)
+    if ttl <= 0 or max_entries <= 0 or not vector:
+        return
+    with _query_cache_lock:
+        _query_cache[key] = (time.time(), tuple(float(v) for v in vector))
+        _query_cache.move_to_end(key)
+        while len(_query_cache) > max_entries:
+            _query_cache.popitem(last=False)
 
 
 @dataclass
@@ -53,6 +110,8 @@ class QueryEmbeddingResult:
     model: str = ""
     ok: bool = True
     error: Optional[str] = None
+    # True si el vector vino de la caché LRU de consultas.
+    cache_hit: bool = False
 
 
 @dataclass
@@ -192,10 +251,24 @@ class EmbeddingService:
             result.ok = False
             result.error = "empty query"
             return result
+        cache_key = (
+            _query_cache_key(self.model, self.dimensions, text)
+            if bool(getattr(settings, "embedding_query_cache_enabled", False))
+            else None
+        )
+        if cache_key:
+            cached = _get_cached_query(cache_key)
+            if cached is not None:
+                result.embedding = cached
+                result.dimensions = self.dimensions
+                result.cache_hit = True
+                return result
         try:
             vectors = self.client.embed([text], self.model)
             result.embedding = list(vectors[0])
             result.dimensions = self.dimensions
+            if cache_key and result.embedding:
+                _store_cached_query(cache_key, result.embedding)
         except Exception as exc:
             result.ok = False
             result.error = str(exc)

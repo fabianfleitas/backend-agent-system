@@ -1039,3 +1039,135 @@ def test_handoff_creation_deferred_to_background_tasks(monkeypatch) -> None:
     assert handoff.created[0]["motivo"] == "DOMAIN_OUT_OF_SCOPE"
     assert audit.logs
     assert "HANDOFF:DOMAIN_OUT_OF_SCOPE" in audit.logs[-1]["observaciones"]
+
+
+def test_chat_persists_user_message_in_parallel_with_retrieval(monkeypatch) -> None:
+    import threading
+
+    monkeypatch.setattr(settings, "embeddings_enabled", True)
+    monkeypatch.setattr(settings, "llm_enabled", False)
+    service, retrieval, _, messages, _, _ = _make_service(
+        _RetrievalResult([_chunk(10, 0.85)])
+    )
+    create_started = threading.Event()
+    release_create = threading.Event()
+    original_create = messages.create_message
+
+    def slow_create(**kwargs):
+        if kwargs.get("role") == "USER":
+            create_started.set()
+            assert release_create.wait(2.0), "retrieval no arrancó en paralelo"
+        return original_create(**kwargs)
+
+    original_retrieve = retrieval.retrieve
+
+    def waiting_retrieve(query, institucion_id=None):
+        assert create_started.wait(1.0), "persistencia USER no arrancó"
+        release_create.set()
+        return original_retrieve(query, institucion_id)
+
+    messages.create_message = slow_create  # type: ignore[method-assign]
+    retrieval.retrieve = waiting_retrieve  # type: ignore[method-assign]
+    result = service.answer_text_query(_auth(), 1, "¿requisitos?")
+    assert result is not None
+    assert result.timings_ms["user_message_persistence"] >= 0.0
+    assert result.timings_ms["retrieval"] >= 0.0
+    assert len(retrieval.calls) == 1
+    assert any(m.get("role") == "USER" for m in messages.messages)
+
+
+def test_voice_query_uses_llm_voice_model_override_without_changing_text(monkeypatch) -> None:
+    from app.services import chat_service as chat_module
+    from app.services.config_service import ConfigService
+
+    monkeypatch.setattr(settings, "stt_enabled", True)
+    monkeypatch.setattr(settings, "embeddings_enabled", True)
+    monkeypatch.setattr(settings, "llm_enabled", True)
+    monkeypatch.setattr(settings, "judge_enabled", False)
+    monkeypatch.setattr(
+        ConfigService,
+        "get_bool",
+        lambda self, clave, institucion_id=None, default=False: (
+            True if clave == "llm_enabled" else False
+        ),
+    )
+    values = {
+        "llm_model": "base/modelo",
+        "llm_voice_model": "voz/modelo-rapido",
+        "llm_voice_reasoning_effort": "",
+    }
+    monkeypatch.setattr(
+        ConfigService,
+        "get_str",
+        lambda self, clave, institucion_id=None, default="": values.get(clave, default),
+    )
+    instances = []
+
+    class _FakeGenerationService:
+        def __init__(
+            self,
+            model=None,
+            temperature=None,
+            max_tokens=None,
+            system_prompt=None,
+            reasoning_effort=None,
+        ):
+            self.model = model or settings.llm_model
+            self.temperature = temperature
+            self.max_tokens = max_tokens
+            self.system_prompt = system_prompt or "prompt"
+            self.reasoning_effort = reasoning_effort or ""
+            self.calls = []
+            instances.append(self)
+
+        def generate(self, query, chunks, history=None, **kwargs):
+            self.calls.append(kwargs)
+            return _GenerationResult(model=self.model, text="Respuesta de voz.")
+
+    monkeypatch.setattr(chat_module, "GenerationService", _FakeGenerationService)
+    service = ChatService(
+        conversations_repository=FakeConversationsRepository(None),
+        messages_repository=FakeMessagesRepository(),
+        audit_repository=FakeAuditRepository(),
+        feedback_repository=FakeFeedbackRepository(),
+        users_repository=FakeUsersRepository(),
+        retrieval_service=FakeRetrievalService(_RetrievalResult([_chunk(10, 0.85)])),
+        message_documents_repository=FakeMessageDocumentsRepository(),
+        generation_service=None,
+        judge_service=None,
+    )
+    result = service.answer_voice_query(_auth(), 1, "¿requisitos?")
+    assert result is not None
+    voice_used = [i for i in instances if i.calls]
+    assert voice_used and voice_used[-1].model == "voz/modelo-rapido"
+    assert voice_used[-1].reasoning_effort == ""
+
+    text_result = service.answer_text_query(_auth(), 1, "¿requisitos?")
+    assert text_result is not None
+    text_used = [i for i in instances if i.calls]
+    assert text_used[-1].model == "base/modelo"
+
+
+def test_voice_query_caps_context_chunks_and_history(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "stt_enabled", True)
+    monkeypatch.setattr(settings, "embeddings_enabled", True)
+    monkeypatch.setattr(settings, "llm_enabled", True)
+    monkeypatch.setattr(settings, "llm_history_enabled", True)
+    monkeypatch.setattr(settings, "llm_voice_max_context_chunks", 2)
+    monkeypatch.setattr(settings, "llm_voice_history_max_messages", 2)
+    monkeypatch.setattr(settings, "llm_voice_history_max_tokens", 300)
+    retrieval_result = _RetrievalResult(
+        [_chunk(10, 0.9), _chunk(11, 0.8), _chunk(12, 0.7)]
+    )
+    service, retrieval, md, messages, audit, generation = _make_service(retrieval_result)
+    for idx in range(3):
+        messages.create_message(conversation_id=1, rol_mensaje="USER", contenido_texto=f"pregunta {idx}")
+        messages.create_message(conversation_id=1, rol_mensaje="ASSISTANT", contenido_texto=f"respuesta {idx}")
+    result = service.answer_voice_query(_auth(), 1, "¿requisitos?")
+    assert result is not None
+    query, chunks, history = generation.calls[0]
+    assert [c.chunk_id for c in chunks] == [10, 11]
+    assert len(result.sources) == 2
+    assert len(md.rows) == 2
+    assert len(history) == 2
+    assert history[-1]["content"] == "respuesta 2"

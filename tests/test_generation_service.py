@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import List, Optional
 
 from app.integrations.openrouter_client import LLMResponse
-from app.services.generation_service import GenerationService, SYSTEM_PROMPT
+from app.services.generation_service import GenerationService, SYSTEM_PROMPT, VOICE_SYSTEM_PROMPT
 from app.services.retrieval_service import RetrievedChunk
 
 
@@ -184,3 +184,41 @@ def test_generate_text_mode_does_not_add_voice_instruction() -> None:
     system = fake.calls[-1]["messages"][0]["content"]
     assert "voz alta" not in system
     assert "palabras" not in system
+
+
+def test_generate_voice_mode_uses_compact_system_prompt_by_default(monkeypatch) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "llm_voice_compact_prompt", True)
+    monkeypatch.setattr(settings, "llm_voice_max_words", 40)
+    fake = FakeLLMClient()
+    service = GenerationService(client=fake, model="fake-llm")
+    service.generate("pregunta", [_chunk(1)], voice_mode=True)
+    system = fake.calls[-1]["messages"][0]["content"]
+    assert system.startswith(VOICE_SYSTEM_PROMPT)
+    assert "máximo 40 palabras" in system
+    assert "No menciones documentos, artículos" not in system
+
+
+def test_generate_voice_mode_truncates_chunk_context(monkeypatch) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "llm_voice_max_chunk_chars", 25)
+    monkeypatch.setattr(settings, "llm_voice_compact_prompt", True)
+    chunk = RetrievedChunk(
+        chunk_id=1,
+        document_id=7,
+        document_version_id=6,
+        document_title="Reglamento.pdf",
+        page_number=2,
+        chunk_text="INICIO " + ("x" * 100) + " FINAL_QUE_NO_DEBE_APARECER",
+        similarity=0.8,
+    )
+    service = GenerationService(client=FakeLLMClient(), model="fake-llm", system_prompt="prompt")
+    service.generate("pregunta", [chunk], voice_mode=True)
+    voice_user = service.client.calls[-1]["messages"][1]["content"]
+    assert "FINAL_QUE_NO_DEBE_APARECER" not in voice_user
+
+    service.generate("pregunta", [chunk])
+    text_user = service.client.calls[-1]["messages"][1]["content"]
+    assert "FINAL_QUE_NO_DEBE_APARECER" in text_user

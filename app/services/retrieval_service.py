@@ -113,6 +113,7 @@ class RetrievalService:
         result = RetrievalResult()
         timings: dict[str, float] = {
             "embed_query": 0.0,
+            "embed_cache_hit": 0.0,
             "resolve_params": 0.0,
             "match_chunks": 0.0,
             "post_process": 0.0,
@@ -126,6 +127,7 @@ class RetrievalService:
         phase_started = time.perf_counter()
         embedding = self.embedding_service.embed_query(query)
         timings["embed_query"] = (time.perf_counter() - phase_started) * 1000.0
+        timings["embed_cache_hit"] = 1.0 if bool(getattr(embedding, "cache_hit", False)) else 0.0
         if not embedding.ok or not embedding.embedding:
             # Falla de embeddings: se corta la recuperación y el pipeline decidirá
             # el fallback (sin contexto no se puede responder con fidelidad).
@@ -185,11 +187,13 @@ class RetrievalService:
         result.total = len(chunks)
         result.elapsed_ms = (time.perf_counter() - start) * 1000.0
         logger.info(
-            "Retrieval done model=%s total=%s top_similarity=%s threshold=%.3f elapsed_ms=%.1f",
+            "Retrieval done model=%s total=%s top_similarity=%s threshold=%.3f "
+            "embed_cache_hit=%s elapsed_ms=%.1f",
             embedding.model,
             result.total,
             f"{chunks[0].similarity:.4f}" if chunks else "n/a",
             self.similarity_threshold,
+            bool(getattr(embedding, "cache_hit", False)),
             result.elapsed_ms,
         )
         return result

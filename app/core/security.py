@@ -424,6 +424,18 @@ def require_institution_admin_strict(auth: AuthContext) -> AuthContext:
     return auth
 
 
+def get_smtp_admin_auth(auth: AuthContext = Depends(get_auth_context)) -> AuthContext:
+    """Dependencia FastAPI: configuración SMTP y correo de prueba.
+
+    Admite al platform admin (configura la configuración global, aunque no
+    tenga membresía institucional) y al staff institucional ADMIN|SECRETARIA
+    (configura la de su institución).
+    """
+    if auth.is_platform_admin:
+        return auth
+    return require_institution_admin(auth)
+
+
 def get_institution_admin_only_auth(auth: AuthContext = Depends(get_auth_context)) -> AuthContext:
     """Dependencia FastAPI: exige ADMIN institucional estricto (sin SECRETARIA)."""
     return require_institution_admin_strict(auth)

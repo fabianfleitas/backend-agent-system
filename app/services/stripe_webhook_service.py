@@ -24,6 +24,8 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from app.services.stripe_money import from_stripe_amount
+from app.core.config import settings
 from app.repositories.billing_repository import BillingRepository
 from app.repositories.stripe_events_repository import StripeEventsRepository
 from app.repositories.institutions_repository import InstitutionsRepository
@@ -31,6 +33,35 @@ from app.services.notification_service import NotificationService
 from app.services.stripe_agent_service import get_stripe_agent_service
 
 logger = logging.getLogger(__name__)
+
+
+def history_event_type(
+    *,
+    estado_anterior: Optional[str],
+    estado_nuevo: Optional[str],
+    plan_anterior_id: Optional[int],
+    plan_nuevo_id: Optional[int],
+) -> str:
+    """Tipo de evento válido para `suscripcion_historial` según la transición.
+
+    La tabla tiene un CHECK con el vocabulario `CREATED | ACTIVATED | RENEWED |
+    PLAN_CHANGED | CANCELED | EXPIRED | PAUSED | RESUMED | PAYMENT_FAILED |
+    PAYMENT_SUCCEEDED`; los nombres de evento de Stripe (p. ej.
+    `customer.subscription.updated`) no son válidos y hacían fallar el historial.
+    """
+    estado = (estado_nuevo or "").upper()
+    anterior = (estado_anterior or "").upper()
+    if estado == "ACTIVE":
+        if anterior == "ACTIVE":
+            return "PLAN_CHANGED" if plan_anterior_id != plan_nuevo_id else "RENEWED"
+        return "ACTIVATED"
+    return {
+        "CANCELLED": "CANCELED",
+        "EXPIRED": "EXPIRED",
+        "SUSPENDED": "PAUSED",
+        "PENDING_PAYMENT": "PAYMENT_FAILED",
+        "TRIAL": "ACTIVATED",
+    }.get(estado, "RENEWED")
 
 
 class StripeWebhookService:
@@ -78,24 +109,70 @@ class StripeWebhookService:
         absorben (fallo suave) para no romper el webhook.
         """
         try:
-            if institucion_id is None:
-                return
-            institution = self.institutions_repo.get_institucion(institucion_id)
-            destinatario = (institution or {}).get("email_contacto")
-            if not destinatario:
-                return
-            self.notifications_service.send_automated(
+            destinatario = None
+            if institucion_id is not None:
+                institution = self.institutions_repo.get_institucion(institucion_id)
+                destinatario = (institution or {}).get("email_contacto")
+                if destinatario:
+                    self.notifications_service.send_automated(
+                        institucion_id,
+                        destinatario=destinatario,
+                        asunto=asunto,
+                        contenido=contenido,
+                        contenido_texto=contenido,
+                        tipo=tipo,
+                        suscripcion_id=suscripcion_id,
+                        clave_idempotencia=f"stripe-{event_id}-{tipo}",
+                    )
+            self._enviar_copia_plataforma(
                 institucion_id,
-                destinatario=destinatario,
+                suscripcion_id=suscripcion_id,
+                tipo=tipo,
                 asunto=asunto,
                 contenido=contenido,
                 contenido_texto=contenido,
-                tipo=tipo,
-                suscripcion_id=suscripcion_id,
-                clave_idempotencia=f"stripe-{event_id}-{tipo}",
+                clave_base=f"stripe-{event_id}-{tipo}",
+                destinatario_institucional=destinatario,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("No se pudo enviar notificación %s para institución %s: %s", tipo, institucion_id, exc)
+
+    def _enviar_copia_plataforma(
+        self,
+        institucion_id: Optional[int],
+        *,
+        suscripcion_id: Optional[int],
+        tipo: str,
+        asunto: str,
+        contenido: str,
+        contenido_texto: Optional[str],
+        clave_base: str,
+        destinatario_institucional: Optional[str] = None,
+    ) -> None:
+        """Envía una copia de la notificación a la casilla de plataforma.
+
+        No duplica si la casilla de plataforma coincide con el destinatario
+        institucional. Usa idempotencia propia (`{clave_base}:platform`) y es
+        de fallo suave: un error en la copia no afecta el envío institucional.
+        """
+        destino = (settings.platform_notifications_email or "").strip()
+        if not destino:
+            return
+        if destinatario_institucional and destino.lower() == destinatario_institucional.strip().lower():
+            return
+        try:
+            self.notifications_service.send_automated(
+                institucion_id,
+                destinatario=destino,
+                asunto=asunto,
+                contenido=contenido,
+                contenido_texto=contenido_texto,
+                tipo=tipo,
+                suscripcion_id=suscripcion_id,
+                clave_idempotencia=f"{clave_base}:platform",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No se pudo enviar copia de notificación %s a plataforma: %s", tipo, exc)
 
     def _institution_by_customer(self, stripe_customer_id: Optional[str]) -> Optional[dict]:
         """Resuelve la institución a partir del `customer` de Stripe.
@@ -369,8 +446,7 @@ class StripeWebhookService:
                 return
             institucion_id = institucion.get("id")
             destinatario = institucion.get("email_contacto")
-            if not institucion_id or not destinatario:
-                logger.warning("Institución sin email_contacto; no se envía comprobante de pago (institución=%s)", institucion_id)
+            if not institucion_id:
                 return
             data = self._receipt_data(
                 institucion=institucion,
@@ -380,15 +456,29 @@ class StripeWebhookService:
                 stripe_payload=stripe_payload,
             )
             asunto, contenido = self._render_receipt(institucion_id, data)
-            self.notifications_service.send_automated(
+            clave_base = f"payment-receipt-{comprobante.get('id') or pago.get('id')}"
+            if destinatario:
+                self.notifications_service.send_automated(
+                    institucion_id,
+                    destinatario=destinatario,
+                    asunto=asunto,
+                    contenido=contenido,
+                    contenido_texto=self._receipt_text(data),
+                    tipo="PAYMENT_SUCCESS",
+                    suscripcion_id=suscripcion_id,
+                    clave_idempotencia=clave_base,
+                )
+            else:
+                logger.warning("Institución sin email_contacto; no se envía comprobante de pago (institución=%s)", institucion_id)
+            self._enviar_copia_plataforma(
                 institucion_id,
-                destinatario=destinatario,
+                suscripcion_id=suscripcion_id,
+                tipo="PAYMENT_SUCCESS",
                 asunto=asunto,
                 contenido=contenido,
                 contenido_texto=self._receipt_text(data),
-                tipo="PAYMENT_SUCCESS",
-                suscripcion_id=suscripcion_id,
-                clave_idempotencia=f"payment-receipt-{comprobante.get('id') or pago.get('id')}",
+                clave_base=clave_base,
+                destinatario_institucional=destinatario,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("No se pudo enviar el comprobante de pago: %s", exc)
@@ -516,7 +606,12 @@ class StripeWebhookService:
             if updated and (updated.get("estado") != estado_anterior or updated.get("plan_id") != plan_anterior_id):
                 self.billing_repo.create_suscripcion_historial(
                     suscripcion_id=updated.get("id"),
-                    tipo_evento="SUBSCRIPTION_UPDATED",
+                    tipo_evento=history_event_type(
+                        estado_anterior=estado_anterior,
+                        estado_nuevo=updated.get("estado"),
+                        plan_anterior_id=plan_anterior_id,
+                        plan_nuevo_id=updated.get("plan_id"),
+                    ),
                     estado_anterior=estado_anterior,
                     estado_nuevo=updated.get("estado"),
                     plan_anterior_id=plan_anterior_id,
@@ -573,7 +668,7 @@ class StripeWebhookService:
                         referencia=referencia,
                         numero=obj.get("number") or obj.get("id"),
                         tipo_comprobante="FACTURA",
-                        importe=result.get("importe") or (obj.get("amount_paid") or 0) / 100,
+                        importe=result.get("importe") or from_stripe_amount(obj.get("amount_paid") or 0, obj.get("currency") or "usd"),
                         moneda=(obj.get("currency") or "usd").upper(),
                         fecha_emision=fecha_emision,
                     )
@@ -651,7 +746,7 @@ class StripeWebhookService:
             try:
                 self.billing_repo.create_suscripcion_historial(
                     suscripcion_id=sub["id"],
-                    tipo_evento="CHECKOUT_COMPLETED",
+                    tipo_evento="ACTIVATED",
                     estado_anterior=sub.get("estado"),
                     estado_nuevo="ACTIVE",
                     descripcion=f"Checkout session completed: {session_id}",
@@ -692,7 +787,7 @@ class StripeWebhookService:
                 referencia=referencia,
                 numero=numero,
                 tipo_comprobante="FACTURA" if invoice_obj else "CONFIRMACION_PAGO",
-                importe=(importe or 0) / 100 if importe is not None else updated_pago.get("importe"),
+                importe=from_stripe_amount(importe, (invoice_obj.get("currency") or obj.get("currency") or "usd")) if importe is not None else updated_pago.get("importe"),
                 moneda=(invoice_obj.get("currency") or obj.get("currency") or "usd").upper(),
                 fecha_emision=fecha_pago,
             )

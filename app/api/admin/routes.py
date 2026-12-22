@@ -972,7 +972,10 @@ def sync_plan_with_stripe(
     interval = (plan.get("intervalo") or "monthly").lower()
     recurring_interval = "month" if interval.startswith("month") else "year" if interval.startswith("year") else None
     currency = (plan.get("moneda") or "USD").lower()
-    unit_amount = int(round(float(plan.get("precio") or 0) * 100))
+    # Monedas cero-decimal (PYG) no se multiplican por 100: Stripe las recibe tal cual.
+    from app.services.stripe_money import to_stripe_amount
+
+    unit_amount = to_stripe_amount(plan.get("precio"), currency)
 
     price = service.create_or_update_price(
         product_id=product["id"],

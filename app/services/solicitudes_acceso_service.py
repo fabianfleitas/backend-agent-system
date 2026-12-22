@@ -70,9 +70,11 @@ class SolicitudAccesoService:
 
     def _avisar(self, solicitud: dict) -> None:
         """El aviso por correo falla suave: la solicitud ya quedó persistida."""
-        destino = (settings.solicitudes_email or "").strip()
+        destino = (
+            settings.platform_notifications_email or settings.solicitudes_email or ""
+        ).strip()
         if not destino:
-            logger.info("SOLICITUDES_EMAIL no configurado; no se envía aviso de solicitud")
+            logger.info("PLATFORM_NOTIFICATIONS_EMAIL no configurado; no se envía aviso de solicitud")
             return
 
         institucion = solicitud.get("institucion_nombre") or "(sin nombre)"

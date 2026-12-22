@@ -117,13 +117,89 @@ def test_send_test(monkeypatch):
     assert svc.calls[0][0] == "send_test"
 
 
+def _platform_admin() -> AuthContext:
+    return AuthContext(external_auth_id="pa", institucion_id=None, tipo_miembro=None, is_platform_admin=True)
+
+
 def test_notifications_blocks_platform_admin_without_membership(monkeypatch):
-    auth = AuthContext(external_auth_id="pa", institucion_id=None, tipo_miembro=None, is_platform_admin=True)
     svc = FakeNotificationService()
     _apply_fake(monkeypatch, svc)
-    app = _make_app(auth)
+    app = _make_app(_platform_admin())
+    # El listado institucional sigue reservado a miembros de una institución.
     assert TestClient(app).get("/api/admin/notifications").status_code == 403
-    assert TestClient(app).post("/api/admin/notifications/send-test", json={"email": "x@y.z"}).status_code == 403
+
+
+def test_platform_admin_puede_configurar_smtp_global_y_probar(monkeypatch):
+    class FakeGlobalService(FakeNotificationService):
+        def get_smtp_config(self, auth=None):
+            self.calls.append("get_smtp_config")
+            return dict(SMTP, institucion_id=None)
+
+        def update_smtp_config(self, auth, payload):
+            self.calls.append(("update_smtp_config", payload.servidor))
+            return dict(SMTP, institucion_id=None, servidor=payload.servidor)
+
+    svc = FakeGlobalService()
+    _apply_fake(monkeypatch, svc)
+    app = _make_app(_platform_admin())
+    client = TestClient(app)
+
+    get_resp = client.get("/api/admin/smtp")
+    assert get_resp.status_code == 200
+    assert get_resp.json()["institucion_id"] is None
+
+    payload = {
+        "servidor": "smtp.gmail.com",
+        "puerto": 587,
+        "cifrado": "STARTTLS",
+        "usuario": "u@gmail.com",
+        "password": "app-pass",
+        "correo_remitente": "u@gmail.com",
+    }
+    put_resp = client.put("/api/admin/smtp", json=payload)
+    assert put_resp.status_code == 200
+    assert put_resp.json()["institucion_id"] is None
+    assert put_resp.json()["servidor"] == "smtp.gmail.com"
+    assert "password" not in put_resp.json()
+
+    test_resp = client.post("/api/admin/notifications/send-test", json={"email": "u@gmail.com"})
+    assert test_resp.status_code == 200
+
+
+def test_update_smtp_service_platform_admin_escribe_config_global():
+    class FakeSmtpRepo:
+        def __init__(self):
+            self.calls = []
+
+        def get_config(self, institucion_id):
+            return None
+
+        def upsert(self, institucion_id, **kwargs):
+            self.calls.append((institucion_id, kwargs))
+            return {"institucion_id": institucion_id, **kwargs}
+
+    from app.schemas.admin import SmtpConfigIn
+
+    repo = FakeSmtpRepo()
+    svc = NotificationService(notifications_repo=object(), smtp_repo=repo, templates_repo=object())
+    payload = SmtpConfigIn(
+        servidor="smtp.gmail.com",
+        puerto=587,
+        cifrado="STARTTLS",
+        usuario="u@gmail.com",
+        password="app-pass",
+        correo_remitente="u@gmail.com",
+        nombre_remitente="Voxia Admin",
+    )
+
+    out = svc.update_smtp_config(_platform_admin(), payload)
+    assert repo.calls[0][0] is None
+    assert out["institucion_id"] is None
+    assert repo.calls[0][1]["password_secret_ref"] == "app-pass"
+
+    # Un admin institucional sigue escribiendo la config de su propia institución.
+    svc.update_smtp_config(_admin(), payload)
+    assert repo.calls[1][0] == 1
 
 
 # --- Service level ---
@@ -209,3 +285,50 @@ def test_notification_service_send_email_marks_failed_when_no_smtp(monkeypatch):
     )
     result = svc.send_email(_admin(), destinatario="a@inst.edu", asunto="Hola", contenido="Hola")
     assert result["estado"] == "FAILED"
+
+def test_send_smtp_no_enmascara_error_de_login_con_el_quit(monkeypatch):
+    """Si Gmail corta la conexión tras rechazar el login, quit() no debe tapar el 535."""
+    import smtplib
+
+    import pytest
+
+    from app.services import notification_service as ns
+
+    closed = []
+
+    class FakeServer:
+        def __init__(self, host, port, timeout=None):
+            self.host, self.port, self.timeout = host, port, timeout
+
+        def starttls(self):
+            pass
+
+        def login(self, usuario, password):
+            raise smtplib.SMTPAuthenticationError(535, b"5.7.8 Username and Password not accepted")
+
+        def send_message(self, msg):
+            raise AssertionError("no debe intentar enviar si el login falló")
+
+        def quit(self):
+            raise smtplib.SMTPServerDisconnected("please run connect() first")
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(ns.smtplib, "SMTP", FakeServer)
+    svc = NotificationService(notifications_repo=object(), smtp_repo=object(), templates_repo=object())
+    config = {
+        "servidor": "smtp.gmail.com",
+        "puerto": 587,
+        "cifrado": "STARTTLS",
+        "usuario": "fabian",
+        "password_secret_ref": "app-pass",
+        "correo_remitente": "a@gmail.com",
+        "timeout_segundos": 10,
+    }
+
+    with pytest.raises(smtplib.SMTPAuthenticationError) as exc:
+        svc._send_smtp(config, "a@gmail.com", "Asunto", None, "Hola")
+
+    assert "535" in str(exc.value)
+    assert closed == [True]

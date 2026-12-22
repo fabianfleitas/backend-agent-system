@@ -45,6 +45,7 @@ class StreamingVoiceChatService:
         background_tasks=None,
         on_delta=None,
         prepared_conversation=None,
+        on_answer_ready=None,
     ):
         self.calls.append(
             {
@@ -53,6 +54,7 @@ class StreamingVoiceChatService:
                 "on_delta": on_delta,
                 "prepared": prepared_conversation is not None,
                 "background_tasks": background_tasks is not None,
+                "has_answer_ready": on_answer_ready is not None,
             }
         )
         if self.result is None:
@@ -343,3 +345,308 @@ def test_voice_stream_without_deltas_emits_final_response_once(monkeypatch):
     body = resp.text
     assert _event_payloads(body, "delta") == [{"text": "Hola mundo"}]
     assert _event_payloads(body, "done")[0]["response"] == "Hola mundo"
+
+
+class _StreamingSynthesisService(FakeSynthesisService):
+    def __init__(self, chunks=(b"ID3-", b"mp3"), fail_with=None, fail_after_chunks=None):
+        super().__init__()
+        self.chunks = chunks
+        self.fail_with = fail_with
+        self.fail_after_chunks = fail_after_chunks
+
+    def synthesize_stream(self, text, on_chunk=None):
+        self.calls.append(text)
+        sent = b""
+        for index, chunk in enumerate(self.chunks):
+            if self.fail_after_chunks is not None and index >= self.fail_after_chunks:
+                return SynthesisResult(
+                    audio_bytes=sent,
+                    content_type="audio/mpeg",
+                    model="fake-tts",
+                    ok=False,
+                    error=self.fail_with or "stream cut",
+                    streamed=True,
+                    first_chunk_ms=80.0,
+                )
+            sent += chunk
+            if on_chunk is not None:
+                on_chunk(chunk, "audio/mpeg")
+        return SynthesisResult(
+            audio_bytes=sent,
+            content_type="audio/mpeg",
+            model="fake-tts",
+            ok=True,
+            streamed=True,
+            first_chunk_ms=80.0,
+        )
+
+
+def _audio_chunk_payloads(body: str) -> list[dict]:
+    return _event_payloads(body, "audio_chunk")
+
+
+def test_voice_stream_emits_tts_audio_chunks_and_done(monkeypatch, caplog):
+    monkeypatch.setattr(settings, "stt_enabled", True)
+    monkeypatch.setattr(settings, "tts_enabled", True)
+    synthesis = _StreamingSynthesisService()
+    audio = FakeAudioService()
+    app = _configure(
+        StreamingVoiceChatService(_result()),
+        FakeTranscriptionService(),
+        audio,
+        synthesis=synthesis,
+        audit=FakeAuditRepository(),
+        stt_enabled=True,
+        tts_enabled=True,
+    )
+    with caplog.at_level("INFO", logger="app.api.chat.routes"):
+        with TestClient(app) as client:
+            resp = _post_stream(client)
+
+    assert resp.status_code == 200
+    body = resp.text
+    chunks = _audio_chunk_payloads(body)
+    assert [base64.b64decode(c["audio"]) for c in chunks] == [b"ID3-", b"mp3"]
+    assert all(c["content_type"] == "audio/mpeg" for c in chunks)
+    done = _event_payloads(body, "done")[0]
+    assert base64.b64decode(done["audio_base64"]) == b"ID3-mp3"
+    assert synthesis.calls == ["Hola mundo"]
+    assert audio.calls and audio.calls[0]["response_audio_bytes"] == b"ID3-mp3"
+    assert "TTS_FAILED" not in body
+    timing_logs = [r.message for r in caplog.records if "voice_stream_timing" in r.message]
+    assert timing_logs
+    assert "'preflight':" in timing_logs[-1]
+    assert "'preflight_deps':" in timing_logs[-1]
+    assert "'preflight_conversation':" in timing_logs[-1]
+    assert "'preflight_consent_audio':" in timing_logs[-1]
+    assert "'time_to_first_audio':" in timing_logs[-1]
+
+
+def test_voice_stream_starts_tts_before_chat_persistence_finishes(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(settings, "stt_enabled", True)
+    monkeypatch.setattr(settings, "tts_enabled", True)
+    tts_started = threading.Event()
+    overlap: list[bool] = []
+
+    class _OverlapChat(StreamingVoiceChatService):
+        def answer_voice_query(
+            self,
+            *,
+            auth,
+            conversation_id,
+            transcription,
+            background_tasks=None,
+            on_delta=None,
+            prepared_conversation=None,
+            on_answer_ready=None,
+        ):
+            result = super().answer_voice_query(
+                auth=auth,
+                conversation_id=conversation_id,
+                transcription=transcription,
+                background_tasks=background_tasks,
+                on_delta=on_delta,
+                prepared_conversation=prepared_conversation,
+            )
+            assert on_answer_ready is not None
+            on_answer_ready("Hola mundo")
+            # Simula persistencia del turno: en secuencial el TTS recién
+            # arrancaría después de esto y el wait expiraría.
+            overlap.append(tts_started.wait(2.0))
+            return result
+
+    class _SignalingSynthesis(_StreamingSynthesisService):
+        def synthesize_stream(self, text, on_chunk=None):
+            tts_started.set()
+            return super().synthesize_stream(text, on_chunk)
+
+    synthesis = _SignalingSynthesis()
+    app = _configure(
+        _OverlapChat(_result()),
+        FakeTranscriptionService(),
+        FakeAudioService(),
+        synthesis=synthesis,
+        audit=FakeAuditRepository(),
+        stt_enabled=True,
+        tts_enabled=True,
+    )
+    with TestClient(app) as client:
+        resp = _post_stream(client)
+
+    assert resp.status_code == 200
+    assert overlap == [True]
+    body = resp.text
+    assert [base64.b64decode(c["audio"]) for c in _audio_chunk_payloads(body)] == [
+        b"ID3-",
+        b"mp3",
+    ]
+    assert base64.b64decode(_event_payloads(body, "done")[0]["audio_base64"]) == b"ID3-mp3"
+
+
+def test_voice_stream_tts_partial_failure_keeps_chunk_and_warns(monkeypatch):
+    monkeypatch.setattr(settings, "stt_enabled", True)
+    monkeypatch.setattr(settings, "tts_enabled", True)
+    synthesis = _StreamingSynthesisService(fail_with="mid cut", fail_after_chunks=1)
+    audit = FakeAuditRepository()
+    audio = FakeAudioService()
+    app = _configure(
+        StreamingVoiceChatService(_result()),
+        FakeTranscriptionService(),
+        audio,
+        synthesis=synthesis,
+        audit=audit,
+        stt_enabled=True,
+        tts_enabled=True,
+    )
+    with TestClient(app) as client:
+        resp = _post_stream(client)
+
+    assert resp.status_code == 200
+    body = resp.text
+    chunks = _audio_chunk_payloads(body)
+    assert [base64.b64decode(c["audio"]) for c in chunks] == [b"ID3-"]
+    warnings = _event_payloads(body, "warning")
+    assert warnings and warnings[0]["code"] == "TTS_FAILED_PARTIAL"
+    done = _event_payloads(body, "done")[0]
+    assert base64.b64decode(done["audio_base64"]) == b"ID3-"
+    assert audit.updates and audit.updates[-1][1].endswith("| TTS_FAILED: mid cut")
+    assert audio.calls and audio.calls[0]["response_audio_bytes"] == b"ID3-"
+    assert body.index("event: warning") < body.index("event: done")
+
+
+class _PerTextSynthesis(FakeSynthesisService):
+    """Emite chunks distinguibles por segmento y registra el texto recibido."""
+
+    def synthesize_stream(self, text, on_chunk=None):
+        self.calls.append(text)
+        if text.startswith("La matrícula"):
+            chunks = [b"SEG0-A", b"SEG0-B"]
+        else:
+            chunks = [b"SEG1-A", b"SEG1-B"]
+        for chunk in chunks:
+            if on_chunk is not None:
+                on_chunk(chunk, "audio/mpeg")
+        return SynthesisResult(
+            audio_bytes=b"".join(chunks),
+            content_type="audio/mpeg",
+            model="fake-tts",
+            ok=True,
+            streamed=True,
+            first_chunk_ms=40.0,
+        )
+
+
+def test_voice_stream_starts_tts_with_first_sentence_while_llm_generates(monkeypatch, caplog):
+    import threading
+
+    monkeypatch.setattr(settings, "stt_enabled", True)
+    monkeypatch.setattr(settings, "tts_enabled", True)
+    monkeypatch.setattr(settings, "tts_stream_enabled", True)
+    monkeypatch.setattr(settings, "tts_sentence_streaming_enabled", True)
+    tts_started = threading.Event()
+    overlap: list[bool] = []
+    first = "La matrícula requiere documentación vigente."
+    full = f"{first} Debes presentar el formulario."
+
+    class _SentenceChat(StreamingVoiceChatService):
+        def answer_voice_query(
+            self,
+            *,
+            auth,
+            conversation_id,
+            transcription,
+            background_tasks=None,
+            on_delta=None,
+            prepared_conversation=None,
+            on_answer_ready=None,
+        ):
+            result = super().answer_voice_query(
+                auth=auth,
+                conversation_id=conversation_id,
+                transcription=transcription,
+                background_tasks=background_tasks,
+                on_delta=None,
+                prepared_conversation=prepared_conversation,
+            )
+            result.response = full
+            # Simula deltas del LLM: el primero termina con espacio; el segundo
+            # aporta la mayúscula que confirma el fin de la primera oración.
+            on_delta(first + " ")
+            on_delta("Debes presentar el formulario.")
+            overlap.append(tts_started.wait(2.0))
+            if on_answer_ready is not None:
+                on_answer_ready(full)
+            return result
+
+    class _SignalingPerText(_PerTextSynthesis):
+        def synthesize_stream(self, text, on_chunk=None):
+            if text.startswith("La matrícula"):
+                tts_started.set()
+            return super().synthesize_stream(text, on_chunk)
+
+    synthesis = _SignalingPerText()
+    app = _configure(
+        _SentenceChat(_result()),
+        FakeTranscriptionService(),
+        FakeAudioService(),
+        synthesis=synthesis,
+        audit=FakeAuditRepository(),
+        stt_enabled=True,
+        tts_enabled=True,
+    )
+    with caplog.at_level("INFO", logger="app.api.chat.routes"):
+        with TestClient(app) as client:
+            resp = _post_stream(client)
+
+    assert resp.status_code == 200
+    assert overlap == [True]
+    assert synthesis.calls == [first, "Debes presentar el formulario."]
+    timing_logs = [r.message for r in caplog.records if "voice_stream_timing" in r.message]
+    assert timing_logs
+    assert "'tts_segments': 2.0" in timing_logs[-1]
+    assert "'tts_first_start':" in timing_logs[-1]
+    body = resp.text
+    chunks = [base64.b64decode(c["audio"]) for c in _audio_chunk_payloads(body)]
+    assert chunks == [b"SEG0-A", b"SEG0-B", b"SEG1-A", b"SEG1-B"]
+    done = _event_payloads(body, "done")[0]
+    assert base64.b64decode(done["audio_base64"]) == b"SEG0-ASEG0-BSEG1-ASEG1-B"
+    assert done["response"] == full
+
+
+def test_voice_stream_sentence_flag_off_keeps_single_tts_segment(monkeypatch):
+    monkeypatch.setattr(settings, "stt_enabled", True)
+    monkeypatch.setattr(settings, "tts_enabled", True)
+    monkeypatch.setattr(settings, "tts_stream_enabled", True)
+    monkeypatch.setattr(settings, "tts_sentence_streaming_enabled", False)
+    synthesis = _PerTextSynthesis()
+    first = "La matrícula requiere documentación vigente."
+    full = f"{first} Debes presentar el formulario."
+
+    class _OneShotChat(StreamingVoiceChatService):
+        def answer_voice_query(self, *, on_answer_ready=None, on_delta=None, **kwargs):
+            result = super().answer_voice_query(
+                on_delta=on_delta, **kwargs
+            )
+            result.response = full
+            if on_delta is not None:
+                on_delta(full)
+            if on_answer_ready is not None:
+                on_answer_ready(full)
+            return result
+
+    app = _configure(
+        _OneShotChat(_result()),
+        FakeTranscriptionService(),
+        FakeAudioService(),
+        synthesis=synthesis,
+        audit=FakeAuditRepository(),
+        stt_enabled=True,
+        tts_enabled=True,
+    )
+    with TestClient(app) as client:
+        resp = _post_stream(client)
+
+    assert resp.status_code == 200
+    assert synthesis.calls == [full]
